@@ -1,5 +1,6 @@
 -- DeaDEX 1.1.0
 -- Explorer by ServerDead
+-- Mobile adaptation by AlexPT (based on DeaDEX)
 -- Updated 2026-11-03 17:07
 
 local Modules = {}
@@ -41,6 +42,7 @@ local MODULES = {
 	"Apps/Console",
 	"Apps/Viewer",
 	"Apps/SaveInstance",
+	"Apps/Mcp",
 	"Apps/Dumper",
 	"Apps/Settings",
 }
@@ -5590,6 +5592,11 @@ function TreeView.new(options)
 	self.Anchor = nil
 	self.RowHeight = Store.Get("RowHeight", 22)
 	self.Focused = false
+	self._pressNode = nil
+	self._pressInput = nil
+	self._pressTouch = false
+	self._pressTime = 0
+	self._dragArmed = false
 	self.Frame = Create.New("Frame", {
 		Name = "Tree",
 		Size = options.Size or UDim2.fromScale(1, 1),
@@ -5750,12 +5757,19 @@ function TreeView:_makeRow()
 			self:_toggle(node)
 		end
 	end)
-	row.MouseButton1Down:Connect(function()
+	row.InputBegan:Connect(function(input)
+		if not Input.IsPrimary(input) then
+			return
+		end
 		self.Focused = true
 		local node = self:_nodeOfRow(row)
 		if node then
 			self._pressNode = node
-			self._pressPoint = Services.UserInputService:GetMouseLocation()
+			self._pressPoint = Input.Pointer(input)
+			self._pressInput = input
+			self._pressTouch = input.UserInputType == Enum.UserInputType.Touch
+			self._pressTime = os.clock()
+			self._dragArmed = not self._pressTouch
 		end
 	end)
 	row.Activated:Connect(function(input)
@@ -5770,6 +5784,13 @@ function TreeView:_makeRow()
 		self:_click(node, input)
 	end)
 	Input.Secondary(row, function(point)
+		if self._pressTouch and self._dragArmed then
+			return
+		end
+		self._pressNode = nil
+		self._pressInput = nil
+		self._pressTouch = false
+		self._dragArmed = false
 		local node = self:_nodeOfRow(row)
 		if not node then
 			return
@@ -5784,7 +5805,7 @@ function TreeView:_makeRow()
 			self.Anchor = node
 		end
 		self.ContextRequested:Fire(node, point)
-	end)
+	end, 0.9)
 	return row
 end
 
@@ -6174,6 +6195,15 @@ function TreeView:_setDrop(node)
 end
 
 function TreeView:_bindDrag()
+	self.Scope:Connect(self.List.Scroll:GetPropertyChangedSignal("CanvasPosition"), function()
+		if self.Dragging then
+			return
+		end
+		self._pressNode = nil
+		self._pressInput = nil
+		self._pressTouch = false
+		self._dragArmed = false
+	end)
 	self.Scope:Connect(Services.UserInputService.InputChanged, function(input)
 		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
 			return
@@ -6182,9 +6212,35 @@ function TreeView:_bindDrag()
 		if not pressed then
 			return
 		end
-		local point = Services.UserInputService:GetMouseLocation()
+		if self._pressTouch and self._pressInput and input ~= self._pressInput then
+			return
+		end
+		local point
+		if input.UserInputType == Enum.UserInputType.Touch then
+			point = Vector2.new(input.Position.X, input.Position.Y)
+		else
+			point = Services.UserInputService:GetMouseLocation()
+		end
 		if not self.Dragging then
-			if (point - self._pressPoint).Magnitude < 7 or self.Tree.Filter then
+			if self.Tree.Filter then
+				return
+			end
+			local moved = (point - self._pressPoint).Magnitude
+			if self._pressTouch and not self._dragArmed then
+				local held = os.clock() - (self._pressTime or 0)
+				if held < 0.5 then
+					if moved > 10 then
+						self._pressNode = nil
+						self._pressInput = nil
+						self._pressTouch = false
+						self._dragArmed = false
+					end
+					return
+				end
+				self._dragArmed = true
+			end
+			local threshold = self._pressTouch and 18 or 7
+			if moved < threshold then
 				return
 			end
 			if not Selection.Has(pressed.Instance) then
@@ -6232,9 +6288,15 @@ function TreeView:_bindDrag()
 		if not Input.IsPrimary(input) then
 			return
 		end
+		if self._pressTouch and self._pressInput and input ~= self._pressInput then
+			return
+		end
 		local wasDragging = self.Dragging
 		local target = self.DropNode
 		self._pressNode = nil
+		self._pressInput = nil
+		self._pressTouch = false
+		self._dragArmed = false
 		self.Dragging = false
 		self._edge = 0
 		if self.Ghost then
@@ -10900,7 +10962,7 @@ local function hero(ctx, page)
 	Create.New("TextLabel", {
 		Position = UDim2.fromOffset(78, 54),
 		Size = UDim2.new(1, -96, 0, 16),
-		Text = "Instance explorer for executors",
+		Text = "基于 DeaDEX 的移动端适配版",
 		TextSize = 13,
 		TextColor3 = Theme.T("Muted"),
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -10909,7 +10971,7 @@ local function hero(ctx, page)
 	Create.New("TextLabel", {
 		Position = UDim2.fromOffset(78, 72),
 		Size = UDim2.new(1, -96, 0, 14),
-		Text = "by ServerDead",
+		Text = "作者：AlexPT",
 		TextSize = 12,
 		TextColor3 = Theme.T("Faint"),
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -11279,6 +11341,1073 @@ return {
 		function self:Destroy()
 			ctx.Alive = false
 			window:Destroy()
+		end
+		return self
+	end,
+}
+end
+
+Modules["Apps/Mcp"] = function(import)
+local Services = import("Core/Services")
+local Env = import("Core/Env")
+local Util = import("Core/Util")
+local Store = import("Core/Store")
+local Theme = import("Theme/Theme")
+local Create = import("UI/Create")
+local Window = import("UI/Window")
+local Button = import("UI/Button")
+local Field = import("UI/Field")
+local Toast = import("UI/Toast")
+local VirtualList = import("UI/VirtualList")
+local Root = import("UI/Root")
+
+local PROTOCOL_VERSION = "2024-11-05"
+
+local function jsonEncode(value)
+	local http = Services.HttpService
+	if not http then
+		return nil, "HttpService 不可用"
+	end
+	local ok, text = pcall(function()
+		return http:JSONEncode(value)
+	end)
+	if ok then
+		return text
+	end
+	return nil, tostring(text)
+end
+
+local function jsonDecode(text)
+	local http = Services.HttpService
+	if not http then
+		return nil, "HttpService 不可用"
+	end
+	local ok, value = pcall(function()
+		return http:JSONDecode(text)
+	end)
+	if ok then
+		return value
+	end
+	return nil, tostring(value)
+end
+
+local function trim(text)
+	return string.match(tostring(text or ""), "^%s*(.-)%s*$") or ""
+end
+
+local function encodeString(text)
+	local encoded = jsonEncode(text)
+	if encoded then
+		return encoded
+	end
+	return string.format("%q", text)
+end
+
+local function pretty(value, indent)
+	indent = indent or 0
+	local kind = type(value)
+	if kind ~= "table" then
+		if kind == "string" then
+			return encodeString(value)
+		elseif kind == "number" or kind == "boolean" then
+			return tostring(value)
+		end
+		return "null"
+	end
+	local nextIndent = string.rep("  ", indent + 1)
+	local closing = string.rep("  ", indent)
+	local isArray = true
+	local count = 0
+	for key in value do
+		count += 1
+		if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then
+			isArray = false
+			break
+		end
+	end
+	if isArray and count > 0 then
+		for index = 1, count do
+			if value[index] == nil then
+				isArray = false
+				break
+			end
+		end
+	end
+	if isArray then
+		if count == 0 then
+			return "{}"
+		end
+		local parts = {}
+		for index = 1, count do
+			parts[index] = nextIndent .. pretty(value[index], indent + 1)
+		end
+		return "[\n" .. table.concat(parts, ",\n") .. "\n" .. closing .. "]"
+	end
+	local keys = {}
+	for key in value do
+		table.insert(keys, key)
+	end
+	if #keys == 0 then
+		return "{}"
+	end
+	table.sort(keys, function(a, b)
+		return tostring(a) < tostring(b)
+	end)
+	local parts = {}
+	for index, key in keys do
+		local label = type(key) == "string" and encodeString(key) or tostring(key)
+		parts[index] = nextIndent .. label .. ": " .. pretty(value[key], indent + 1)
+	end
+	return "{\n" .. table.concat(parts, ",\n") .. "\n" .. closing .. "}"
+end
+
+local function headerValue(headers, name)
+	if type(headers) ~= "table" then
+		return nil
+	end
+	local target = string.lower(name)
+	for key, value in headers do
+		if type(key) == "string" and string.lower(key) == target then
+			if type(value) == "table" then
+				return value[1] or value.value
+			end
+			return value
+		end
+	end
+	return nil
+end
+
+local function parseSSE(body, expectedId)
+	local text = string.gsub(body, "\r", "")
+	local events, current = {}, {}
+	for line in string.gmatch(text .. "\n", "([^\n]*)\n") do
+		if string.sub(line, 1, 5) == "data:" then
+			local data = string.gsub(string.sub(line, 6), "^%s+", "")
+			table.insert(current, data)
+		elseif line == "" then
+			if #current > 0 then
+				table.insert(events, table.concat(current, "\n"))
+				current = {}
+			end
+		end
+	end
+	if #current > 0 then
+		table.insert(events, table.concat(current, "\n"))
+	end
+	for _, event in events do
+		if event ~= "" and event ~= "[DONE]" then
+			local decoded = jsonDecode(event)
+			if type(decoded) == "table" then
+				if expectedId == nil or decoded.id == expectedId then
+					return decoded
+				end
+			end
+		end
+	end
+	for data in string.gmatch(text, "data:%s*([^\n]+)") do
+		local decoded = jsonDecode(data)
+		if type(decoded) == "table" and (expectedId == nil or decoded.id == expectedId) then
+			return decoded
+		end
+	end
+	return nil
+end
+
+local function decodeBody(body, expectedId)
+	local decoded = jsonDecode(body)
+	if type(decoded) == "table" then
+		if decoded.id == nil and decoded[1] ~= nil and expectedId ~= nil then
+			for _, entry in decoded do
+				if type(entry) == "table" and entry.id == expectedId then
+					return entry
+				end
+			end
+		end
+		return decoded
+	end
+	local event = parseSSE(body, expectedId)
+	if event then
+		return event
+	end
+	return nil, "无法解析 MCP 响应（不是 JSON 或 SSE）"
+end
+
+local function postJson(client, payload)
+	if not Env.request then
+		return nil, "此执行器不支持 request，无法连接 MCP"
+	end
+	local body, encodeError = jsonEncode(payload)
+	if not body then
+		return nil, "JSON 编码失败：" .. tostring(encodeError)
+	end
+	local headers = {
+		["Content-Type"] = "application/json",
+		["Accept"] = "application/json, text/event-stream",
+	}
+	if client.token ~= "" then
+		if string.match(client.token, "^[Bb][Ee][Aa][Rr][Ee][Rr]%s") or string.match(client.token, "^[Bb][Aa][Ss][Ii][Cc]%s") then
+			headers.Authorization = client.token
+		else
+			headers.Authorization = "Bearer " .. client.token
+		end
+	end
+	if client.sessionId and client.sessionId ~= "" then
+		headers["Mcp-Session-Id"] = client.sessionId
+	end
+	if client.protocolVersion and client.protocolVersion ~= "" then
+		headers["MCP-Protocol-Version"] = client.protocolVersion
+	end
+	local ok, response = pcall(Env.request, {
+		Url = client.url,
+		Method = "POST",
+		Headers = headers,
+		Body = body,
+	})
+	if not ok then
+		return nil, "HTTP 请求异常：" .. tostring(response)
+	end
+	if type(response) ~= "table" then
+		return nil, "执行器返回了无效的 HTTP 响应"
+	end
+	local status = tonumber(response.StatusCode or response.status or response.statusCode)
+	local message = response.StatusMessage or response.statusMessage or response.message
+	local responseBody = response.Body or response.body
+	local responseHeaders = response.Headers or response.headers or response.header
+	if response.Success == false then
+		return nil, "请求失败" .. (message and ("：" .. tostring(message)) or "")
+	end
+	if status and (status < 200 or status >= 400) then
+		local detail = type(responseBody) == "string" and responseBody ~= "" and ("：" .. Util.Truncate(responseBody, 200)) or ""
+		return nil, "HTTP " .. tostring(status) .. (message and (" " .. tostring(message)) or "") .. detail
+	end
+	local sessionId = headerValue(responseHeaders, "mcp-session-id")
+	if type(sessionId) == "string" and sessionId ~= "" then
+		client.sessionId = sessionId
+	end
+	if responseBody == nil then
+		return true
+	end
+	if type(responseBody) ~= "string" then
+		responseBody = tostring(responseBody)
+	end
+	if responseBody == "" then
+		return true
+	end
+	local decoded, decodeError = decodeBody(responseBody, payload.id)
+	if not decoded then
+		return nil, decodeError
+	end
+	return decoded
+end
+
+local function rpc(client, method, params, notification)
+	local payload = { jsonrpc = "2.0", method = method }
+	if params ~= nil then
+		payload.params = params
+	end
+	if not notification then
+		client.nextId += 1
+		payload.id = client.nextId
+	end
+	local decoded, err = postJson(client, payload)
+	if notification then
+		if decoded == nil and err then
+			return false, err
+		end
+		if type(decoded) == "table" and decoded.error then
+			local info = decoded.error
+			local message = type(info) == "table" and info.message or tostring(info)
+			return false, tostring(message)
+		end
+		return true
+	end
+	if decoded == nil then
+		return nil, err or "MCP 请求失败"
+	end
+	if type(decoded) ~= "table" then
+		return nil, "MCP 返回了空响应"
+	end
+	if decoded.error then
+		local info = decoded.error
+		local message = type(info) == "table" and info.message or tostring(info)
+		local code = type(info) == "table" and info.code or nil
+		return nil, tostring(message) .. (code and ("（错误 " .. tostring(code) .. "）") or "")
+	end
+	return decoded.result
+end
+
+local function initializeClient(client)
+	local result, err = rpc(client, "initialize", {
+		protocolVersion = PROTOCOL_VERSION,
+		capabilities = {},
+		clientInfo = { name = "DeaDEX", version = "1.1.0" },
+	})
+	if not result then
+		return nil, err or "初始化失败"
+	end
+	if type(result) ~= "table" then
+		return nil, "初始化响应格式无效"
+	end
+	if type(result.protocolVersion) == "string" and result.protocolVersion ~= "" then
+		client.protocolVersion = result.protocolVersion
+	end
+	client.serverInfo = type(result.serverInfo) == "table" and result.serverInfo or {}
+	client.capabilities = type(result.capabilities) == "table" and result.capabilities or {}
+	local notified, notifyError = rpc(client, "notifications/initialized", nil, true)
+	if not notified then
+		return nil, notifyError or "初始化通知失败"
+	end
+	return result
+end
+
+local function requestTools(client)
+	local tools = {}
+	local cursor = nil
+	for _ = 1, 20 do
+		local params = {}
+		if cursor then
+			params.cursor = cursor
+		end
+		local result, err = rpc(client, "tools/list", params)
+		if not result then
+			return nil, err or "获取工具列表失败"
+		end
+		if type(result) == "table" and type(result.tools) == "table" then
+			for _, tool in result.tools do
+				if type(tool) == "table" and type(tool.name) == "string" then
+					table.insert(tools, tool)
+				end
+			end
+		end
+		local nextCursor = type(result) == "table" and result.nextCursor or nil
+		if type(nextCursor) ~= "string" or nextCursor == "" or nextCursor == cursor then
+			break
+		end
+		cursor = nextCursor
+	end
+	return tools
+end
+
+local function invokeTool(client, name, args)
+	return rpc(client, "tools/call", {
+		name = name,
+		arguments = args or {},
+	})
+end
+
+local function formatResult(result)
+	if type(result) ~= "table" then
+		return tostring(result)
+	end
+	local isError = result.isError == true
+	local content = result.content
+	if type(content) == "table" then
+		local parts = {}
+		local allText = true
+		for _, item in content do
+			if type(item) == "table" and item.type == "text" and type(item.text) == "string" then
+				table.insert(parts, item.text)
+			else
+				allText = false
+				break
+			end
+		end
+		if allText and #parts > 0 then
+			return (isError and "错误：\n" or "") .. table.concat(parts, "\n")
+		end
+	end
+	return (isError and "错误：\n" or "") .. pretty(result)
+end
+
+return {
+	Id = "mcp",
+	Title = "MCP 工具",
+	Short = "MCP",
+	Icon = "globe",
+	Order = 65,
+	Description = "连接 MCP 服务器并调用工具",
+	Create = function(App)
+		local saved = Store.Get("McpConfig")
+		if type(saved) ~= "table" then
+			saved = {}
+		end
+		local savedUrl = type(saved.Url) == "string" and saved.Url or ""
+		local savedToken = type(saved.Token) == "string" and saved.Token or ""
+
+		local window = Window.new({
+			Id = "mcp",
+			Title = "MCP 工具",
+			Icon = "globe",
+			Size = Vector2.new(760, 540),
+			MinSize = Vector2.new(560, 380),
+		})
+		local self = {
+			Window = window,
+			Tools = {},
+			Filtered = {},
+			Selected = nil,
+			Client = nil,
+			Connected = false,
+			Busy = false,
+			Destroyed = false,
+			Args = {},
+			ServerName = "",
+			ServerVersion = nil,
+		}
+
+		local showDetail, updateTools, connect, refreshTools, callSelected, saveConfig
+
+		local config = Create.New("Frame", {
+			Name = "Config",
+			Position = UDim2.fromOffset(8, 8),
+			Size = UDim2.new(1, -16, 0, 146),
+			BackgroundColor3 = Theme.T("Panel"),
+			Corner = Theme.RadiusSmall,
+			Stroke = { Color = "Line" },
+			Parent = window.Body,
+		})
+
+		self.UrlField = Field.new({
+			Icon = "link",
+			Placeholder = "MCP 服务器 URL（例如 http://127.0.0.1:3000/mcp）",
+			Text = savedUrl,
+			Clearable = true,
+			Size = UDim2.new(1, -20, 0, 30),
+			Position = UDim2.fromOffset(10, 10),
+			Parent = config,
+		})
+		self.TokenField = Field.new({
+			Placeholder = "鉴权 Token（可选，自动作为 Bearer；也可填完整 Authorization）",
+			Text = savedToken,
+			Mono = true,
+			Size = UDim2.new(1, -20, 0, 30),
+			Position = UDim2.fromOffset(10, 46),
+			Parent = config,
+		})
+		self.ConnectButton = Button.new({
+			Text = "连接",
+			Icon = "globe",
+			Variant = "Primary",
+			Height = 30,
+			Size = UDim2.fromOffset(96, 30),
+			Position = UDim2.fromOffset(10, 82),
+			Parent = config,
+			Callback = function()
+				connect()
+			end,
+		})
+		self.ConnectButton.Instance.Position = UDim2.fromOffset(10, 82)
+		self.RefreshButton = Button.new({
+			Text = "刷新工具",
+			Icon = "refresh-cw",
+			Height = 30,
+			Size = UDim2.fromOffset(108, 30),
+			Position = UDim2.fromOffset(114, 82),
+			Parent = config,
+			Callback = function()
+				refreshTools()
+			end,
+		})
+		self.RefreshButton.Instance.Position = UDim2.fromOffset(114, 82)
+		self.StatusLabel = Create.New("TextLabel", {
+			Position = UDim2.fromOffset(10, 118),
+			Size = UDim2.new(1, -20, 0, 18),
+			Text = savedUrl ~= "" and "配置已加载，点击连接" or "请填写 MCP 服务器 URL",
+			TextSize = 12,
+			TextColor3 = Theme.T("Muted"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Parent = config,
+		})
+
+		local split = Create.New("Frame", {
+			Name = "Split",
+			Position = UDim2.fromOffset(8, 162),
+			Size = UDim2.new(1, -16, 1, -170),
+			BackgroundTransparency = 1,
+			Parent = window.Body,
+		})
+		self.ListFrame = Create.New("Frame", {
+			Name = "ToolList",
+			BackgroundColor3 = Theme.T("Panel"),
+			Corner = Theme.RadiusSmall,
+			Stroke = { Color = "Line" },
+			ClipsDescendants = true,
+			Parent = split,
+		})
+		self.Search = Field.new({
+			Icon = "search",
+			Placeholder = "筛选工具",
+			Clearable = true,
+			Size = UDim2.new(1, -16, 0, 30),
+			Position = UDim2.fromOffset(8, 8),
+			Parent = self.ListFrame,
+		})
+		self.List = VirtualList.new({
+			RowHeight = 46,
+			Padding = 4,
+			Size = UDim2.new(1, -16, 1, -52),
+			Position = UDim2.fromOffset(8, 44),
+			Parent = self.ListFrame,
+			Count = function()
+				return #self.Filtered
+			end,
+			Create = function()
+				return self:_makeRow()
+			end,
+			Bind = function(row, index)
+				self:_bindRow(row, index)
+			end,
+		})
+		self.ListEmpty = Create.New("TextLabel", {
+			Position = UDim2.fromOffset(8, 44),
+			Size = UDim2.new(1, -16, 1, -52),
+			Text = "尚未连接 MCP 服务器",
+			TextColor3 = Theme.T("Faint"),
+			TextSize = 13,
+			TextWrapped = true,
+			ZIndex = 3,
+			Parent = self.ListFrame,
+		})
+
+		self.DetailFrame = Create.New("Frame", {
+			Name = "ToolDetail",
+			BackgroundColor3 = Theme.T("Panel"),
+			Corner = Theme.RadiusSmall,
+			Stroke = { Color = "Line" },
+			ClipsDescendants = true,
+			Parent = split,
+		})
+		self.DetailScroll = Create.New("ScrollingFrame", {
+			Name = "DetailScroll",
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			ScrollBarThickness = Root.IsCompact() and 10 or 4,
+			ScrollingDirection = Enum.ScrollingDirection.Y,
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			CanvasSize = UDim2.new(),
+			Visible = false,
+			Parent = self.DetailFrame,
+		})
+		self.DetailContent = Create.New("Frame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			Padding = { 12, 14, 14, 12 },
+			List = { Gap = 10, HAlign = "Left" },
+			Parent = self.DetailScroll,
+		})
+		self.DetailEmpty = Create.New("TextLabel", {
+			Size = UDim2.fromScale(1, 1),
+			Text = "尚未连接 MCP 服务器",
+			TextColor3 = Theme.T("Faint"),
+			TextSize = 13,
+			TextWrapped = true,
+			ZIndex = 2,
+			Parent = self.DetailFrame,
+		})
+		self.ToolTitle = Create.New("TextLabel", {
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 22),
+			Text = "",
+			TextSize = 15,
+			FontFace = Theme.FontBold,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Parent = self.DetailContent,
+		})
+		self.ToolDesc = Create.New("TextLabel", {
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Text = "",
+			TextWrapped = true,
+			TextSize = 12,
+			TextColor3 = Theme.T("Muted"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			Parent = self.DetailContent,
+		})
+		Create.New("TextLabel", {
+			LayoutOrder = 3,
+			Size = UDim2.new(1, 0, 0, 16),
+			Text = "参数结构",
+			TextSize = 11,
+			FontFace = Theme.FontBold,
+			TextColor3 = Theme.T("Faint"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = self.DetailContent,
+		})
+		self.SchemaLabel = Create.New("TextLabel", {
+			LayoutOrder = 4,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Text = "",
+			TextWrapped = true,
+			FontFace = Theme.Mono,
+			TextSize = 11,
+			TextColor3 = Theme.T("Muted"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			Parent = self.DetailContent,
+		})
+		Create.New("TextLabel", {
+			LayoutOrder = 5,
+			Size = UDim2.new(1, 0, 0, 16),
+			Text = "参数 JSON",
+			TextSize = 11,
+			FontFace = Theme.FontBold,
+			TextColor3 = Theme.T("Faint"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = self.DetailContent,
+		})
+		self.ArgsBox = Create.New("TextBox", {
+			LayoutOrder = 6,
+			Size = UDim2.new(1, 0, 0, 88),
+			Text = "",
+			PlaceholderText = "{\"path\": \".\"}",
+			MultiLine = true,
+			TextWrapped = false,
+			FontFace = Theme.Mono,
+			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			BackgroundColor3 = Theme.T("Field"),
+			BackgroundTransparency = 0,
+			Corner = 6,
+			Stroke = { Color = "LineStrong" },
+			Padding = { 8, 8, 8, 8 },
+			Parent = self.DetailContent,
+		})
+		local callRow = Create.New("Frame", {
+			LayoutOrder = 7,
+			Size = UDim2.new(1, 0, 0, 30),
+			BackgroundTransparency = 1,
+			List = { Dir = "X", Gap = 8, VAlign = "Center" },
+			Parent = self.DetailContent,
+		})
+		self.CallButton = Button.new({
+			Text = "调用工具",
+			Icon = "play",
+			Variant = "Primary",
+			Height = 30,
+			Size = UDim2.fromOffset(120, 30),
+			LayoutOrder = 1,
+			Parent = callRow,
+			Callback = function()
+				callSelected()
+			end,
+		})
+		Create.New("TextLabel", {
+			LayoutOrder = 8,
+			Size = UDim2.new(1, 0, 0, 16),
+			Text = "调用结果",
+			TextSize = 11,
+			FontFace = Theme.FontBold,
+			TextColor3 = Theme.T("Faint"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = self.DetailContent,
+		})
+		self.ResultLabel = Create.New("TextLabel", {
+			LayoutOrder = 9,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			Text = "",
+			TextWrapped = true,
+			FontFace = Theme.Mono,
+			TextSize = 12,
+			TextColor3 = Theme.T("Text"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			Parent = self.DetailContent,
+		})
+
+		function self:_makeRow()
+			local row = Create.New("TextButton", {
+				Name = "ToolRow",
+				Size = UDim2.new(1, -4, 0, 42),
+				BackgroundColor3 = Theme.T("Hover"),
+				BackgroundTransparency = 1,
+				Corner = Theme.RadiusSmall,
+			})
+			Create.New("Frame", {
+				Name = "SelectedBar",
+				Size = UDim2.new(0, 2, 1, -10),
+				Position = UDim2.fromOffset(0, 5),
+				BackgroundColor3 = Theme.T("Accent"),
+				Corner = 1,
+				Visible = false,
+				Parent = row,
+			})
+			Create.New("TextLabel", {
+				Name = "NameLabel",
+				Position = UDim2.fromOffset(10, 3),
+				Size = UDim2.new(1, -20, 0, 18),
+				TextSize = 13,
+				FontFace = Theme.FontMedium,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Parent = row,
+			})
+			Create.New("TextLabel", {
+				Name = "DescLabel",
+				Position = UDim2.fromOffset(10, 22),
+				Size = UDim2.new(1, -20, 0, 16),
+				TextSize = 11,
+				TextColor3 = Theme.T("Faint"),
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				Parent = row,
+			})
+			row.MouseEnter:Connect(function()
+				if not row:GetAttribute("Selected") then
+					row.BackgroundTransparency = 0
+				end
+			end)
+			row.MouseLeave:Connect(function()
+				if not row:GetAttribute("Selected") then
+					row.BackgroundTransparency = 1
+				end
+			end)
+			row.Activated:Connect(function()
+				local index = row:GetAttribute("Index")
+				local tool = index and self.Filtered[index]
+				if tool then
+					showDetail(tool)
+				end
+			end)
+			return row
+		end
+
+		function self:_bindRow(row, index)
+			local tool = self.Filtered[index]
+			row:SetAttribute("Index", index)
+			if not tool then
+				row.Visible = false
+				return
+			end
+			row.Visible = true
+			local selected = self.Selected ~= nil and self.Selected.name == tool.name
+			row:SetAttribute("Selected", selected)
+			local nameLabel = row:FindFirstChild("NameLabel")
+			local descLabel = row:FindFirstChild("DescLabel")
+			local selectedBar = row:FindFirstChild("SelectedBar")
+			if nameLabel then
+				nameLabel.Text = tostring(tool.name or "")
+			end
+			if descLabel then
+				descLabel.Text = type(tool.description) == "string" and tool.description or ""
+			end
+			Theme.Bind(row, "BackgroundColor3", selected and "AccentSoft" or "Hover")
+			row.BackgroundTransparency = selected and 0 or 1
+			if selectedBar then
+				selectedBar.Visible = selected
+			end
+		end
+
+		saveConfig = function()
+			if not self.UrlField or not self.TokenField then
+				return
+			end
+			Store.Set("McpConfig", {
+				Url = trim(self.UrlField:Get()),
+				Token = trim(self.TokenField:Get()),
+			})
+		end
+
+		showDetail = function(tool)
+			self.Selected = tool
+			if tool then
+				self.DetailEmpty.Visible = false
+				self.DetailScroll.Visible = true
+				self.ToolTitle.Text = tostring(tool.name or "")
+				local description = type(tool.description) == "string" and tool.description or ""
+				self.ToolDesc.Text = description ~= "" and description or "无描述"
+				local schema = tool.inputSchema
+				if schema == nil then
+					schema = {}
+				end
+				self.SchemaLabel.Text = type(schema) == "table" and pretty(schema) or tostring(schema)
+				self.ArgsBox.Text = self.Args[tool.name] or ""
+				self.ResultLabel.Text = ""
+				Theme.Bind(self.ResultLabel, "TextColor3", "Text")
+				self.CallButton:SetEnabled(self.Connected and not self.Busy)
+			else
+				self.DetailEmpty.Visible = true
+				self.DetailScroll.Visible = false
+				self.ToolTitle.Text = ""
+				self.ToolDesc.Text = ""
+				self.SchemaLabel.Text = ""
+				self.ArgsBox.Text = ""
+				self.ResultLabel.Text = ""
+				Theme.Bind(self.ResultLabel, "TextColor3", "Text")
+				self.CallButton:SetEnabled(false)
+			end
+			self.List:Rebind()
+		end
+
+		updateTools = function()
+			local query = string.lower(trim(self.Search:Get()))
+			local filtered = {}
+			for _, tool in self.Tools do
+				local name = type(tool.name) == "string" and tool.name or ""
+				local description = type(tool.description) == "string" and tool.description or ""
+				if query == "" or string.find(string.lower(name), query, 1, true) or string.find(string.lower(description), query, 1, true) then
+					table.insert(filtered, tool)
+				end
+			end
+			self.Filtered = filtered
+			self.List:Rebind()
+			if not self.Connected then
+				self.ListEmpty.Text = "尚未连接 MCP 服务器"
+				self.ListEmpty.Visible = true
+				self.DetailEmpty.Text = "尚未连接 MCP 服务器"
+			elseif #self.Tools == 0 then
+				self.ListEmpty.Text = "服务器没有提供工具"
+				self.ListEmpty.Visible = true
+				self.DetailEmpty.Text = "服务器没有提供工具"
+			elseif #filtered == 0 then
+				self.ListEmpty.Text = "没有匹配的工具"
+				self.ListEmpty.Visible = true
+				self.DetailEmpty.Text = "选择左侧工具查看参数并调用"
+			else
+				self.ListEmpty.Visible = false
+				self.DetailEmpty.Text = "选择左侧工具查看参数并调用"
+			end
+			if self.Selected and self.Connected then
+				local still
+				for _, tool in self.Tools do
+					if tool.name == self.Selected.name then
+						still = tool
+						break
+					end
+				end
+				if not still then
+					showDetail(nil)
+				end
+			end
+		end
+
+		connect = function()
+			if self.Busy then
+				return
+			end
+			local url = trim(self.UrlField:Get())
+			if url == "" then
+				Toast.Warn("MCP", "请先填写 MCP 服务器 URL")
+				return
+			end
+			local token = trim(self.TokenField:Get())
+			saveConfig()
+			self.Busy = true
+			self.ConnectButton:SetEnabled(false)
+			self.ConnectButton:SetText("连接中...")
+			self.RefreshButton:SetEnabled(false)
+			self.CallButton:SetEnabled(false)
+			self.StatusLabel.Text = "正在连接 MCP 服务器..."
+			task.spawn(function()
+				local client = {
+					Url = url,
+					Token = token,
+					nextId = 0,
+					protocolVersion = PROTOCOL_VERSION,
+				}
+				local info, err = initializeClient(client)
+				if not info then
+					if self.Destroyed then
+						return
+					end
+					self.Busy = false
+					self.ConnectButton:SetEnabled(true)
+					self.ConnectButton:SetText(self.Connected and "重新连接" or "连接")
+					self.RefreshButton:SetEnabled(self.Connected and self.Client ~= nil)
+					self.CallButton:SetEnabled(self.Connected and self.Selected ~= nil)
+					local message = tostring(err or "未知错误")
+					self.StatusLabel.Text = "连接失败：" .. Util.Truncate(message, 120)
+					Toast.Error("MCP 连接失败", Util.Truncate(message, 180))
+					return
+				end
+				local tools, toolError = requestTools(client)
+				if not tools then
+					if self.Destroyed then
+						return
+					end
+					self.Busy = false
+					self.ConnectButton:SetEnabled(true)
+					self.ConnectButton:SetText(self.Connected and "重新连接" or "连接")
+					self.RefreshButton:SetEnabled(self.Connected and self.Client ~= nil)
+					self.CallButton:SetEnabled(self.Connected and self.Selected ~= nil)
+					local message = tostring(toolError or "未知错误")
+					self.StatusLabel.Text = "获取工具失败：" .. Util.Truncate(message, 120)
+					Toast.Error("MCP 获取工具失败", Util.Truncate(message, 180))
+					return
+				end
+				if self.Destroyed then
+					return
+				end
+				self.Client = client
+				self.ServerInfo = client.serverInfo or {}
+				self.ServerName = tostring(self.ServerInfo.name or "MCP 服务器")
+				self.ServerVersion = self.ServerInfo.version
+				self.Tools = tools
+				self.Connected = true
+				self.Busy = false
+				self.ConnectButton:SetEnabled(true)
+				self.ConnectButton:SetText("重新连接")
+				self.RefreshButton:SetEnabled(true)
+				local versionText = self.ServerVersion and (" v" .. tostring(self.ServerVersion)) or ""
+				self.StatusLabel.Text = "已连接：" .. self.ServerName .. versionText .. "（" .. #self.Tools .. " 个工具）"
+				updateTools()
+				if self.Selected then
+					local still
+					for _, tool in self.Tools do
+						if tool.name == self.Selected.name then
+							still = tool
+							break
+						end
+					end
+					if still then
+						self.Selected = still
+						showDetail(still)
+					else
+						showDetail(nil)
+					end
+				end
+				Toast.Success("MCP 已连接", string.format("发现 %d 个工具", #self.Tools))
+			end)
+		end
+
+		refreshTools = function()
+			if self.Busy then
+				return
+			end
+			if not self.Client then
+				Toast.Warn("MCP", "尚未连接 MCP 服务器")
+				return
+			end
+			self.Busy = true
+			self.RefreshButton:SetEnabled(false)
+			self.ConnectButton:SetEnabled(false)
+			self.CallButton:SetEnabled(false)
+			self.StatusLabel.Text = "正在刷新工具..."
+			task.spawn(function()
+				local tools, err = requestTools(self.Client)
+				if self.Destroyed then
+					return
+				end
+				self.Busy = false
+				self.ConnectButton:SetEnabled(true)
+				if not tools then
+					self.RefreshButton:SetEnabled(true)
+					self.CallButton:SetEnabled(self.Connected and self.Selected ~= nil)
+					local message = tostring(err or "未知错误")
+					self.StatusLabel.Text = "刷新失败：" .. Util.Truncate(message, 120)
+					Toast.Error("MCP 刷新失败", Util.Truncate(message, 180))
+					return
+				end
+				self.Tools = tools
+				self.RefreshButton:SetEnabled(true)
+				self.CallButton:SetEnabled(self.Connected and self.Selected ~= nil)
+				local versionText = self.ServerVersion and (" v" .. tostring(self.ServerVersion)) or ""
+				self.StatusLabel.Text = "已连接：" .. self.ServerName .. versionText .. "（" .. #self.Tools .. " 个工具）"
+				updateTools()
+				Toast.Success("MCP 工具已刷新", string.format("发现 %d 个工具", #self.Tools))
+			end)
+		end
+
+		callSelected = function()
+			if self.Busy then
+				return
+			end
+			local tool = self.Selected
+			if not tool then
+				Toast.Warn("MCP", "请先选择一个工具")
+				return
+			end
+			if not self.Client then
+				Toast.Warn("MCP", "尚未连接 MCP 服务器")
+				return
+			end
+			local raw = trim(self.ArgsBox.Text)
+			local args = {}
+			if raw ~= "" then
+				local decoded, decodeError = jsonDecode(raw)
+				if type(decoded) ~= "table" then
+					Toast.Error("MCP 参数错误", "参数必须是合法的 JSON 对象" .. (decodeError and ("：" .. tostring(decodeError)) or ""))
+					return
+				end
+				args = decoded
+			end
+			self.Args[tool.name] = raw
+			self.Busy = true
+			self.CallButton:SetEnabled(false)
+			self.ConnectButton:SetEnabled(false)
+			self.RefreshButton:SetEnabled(false)
+			self.CallButton:SetText("调用中...")
+			self.ResultLabel.Text = "正在调用 " .. tostring(tool.name) .. " ..."
+			Theme.Bind(self.ResultLabel, "TextColor3", "Muted")
+			task.spawn(function()
+				local result, err = invokeTool(self.Client, tool.name, args)
+				if self.Destroyed then
+					return
+				end
+				self.Busy = false
+				self.CallButton:SetText("调用工具")
+				self.CallButton:SetEnabled(self.Connected)
+				self.ConnectButton:SetEnabled(true)
+				self.RefreshButton:SetEnabled(self.Connected and self.Client ~= nil)
+				if result == nil then
+					local message = tostring(err or "未知错误")
+					self.ResultLabel.Text = "调用失败：" .. message
+					Theme.Bind(self.ResultLabel, "TextColor3", "Danger")
+					Toast.Error("MCP 调用失败", Util.Truncate(message, 180))
+				else
+					local text = formatResult(result)
+					if #text > 100000 then
+						text = string.sub(text, 1, 100000) .. "\n…（已截断）"
+					end
+					self.ResultLabel.Text = text
+					Theme.Bind(self.ResultLabel, "TextColor3", "Text")
+					Toast.Success("MCP 调用完成", tostring(tool.name))
+				end
+			end)
+		end
+
+		local function layout()
+			local screen = Root.ViewportSize()
+			local portrait = Root.IsCompact() and screen.X < screen.Y
+			if portrait then
+				self.ListFrame.Position = UDim2.fromOffset(0, 0)
+				self.ListFrame.Size = UDim2.new(1, 0, 0.36, -4)
+				self.DetailFrame.Position = UDim2.new(0, 0, 0.36, 4)
+				self.DetailFrame.Size = UDim2.new(1, 0, 0.64, -4)
+			else
+				self.ListFrame.Position = UDim2.fromOffset(0, 0)
+				self.ListFrame.Size = UDim2.new(0, 260, 1, 0)
+				self.DetailFrame.Position = UDim2.fromOffset(268, 0)
+				self.DetailFrame.Size = UDim2.new(1, -268, 1, 0)
+			end
+			self.List:Rebind()
+		end
+
+		self.RefreshButton:SetEnabled(false)
+		self.CallButton:SetEnabled(false)
+		self.Search.Changed:Connect(function()
+			updateTools()
+		end)
+		window.Scope:Add(Root.ScaleChanged:Connect(layout))
+		window.Scope:Connect(window.Resized, layout)
+		layout()
+		updateTools()
+		showDetail(nil)
+		window.Scope:Add(function()
+			self.Destroyed = true
+			saveConfig()
+		end)
+		if App.ShuttingDown then
+			window.Scope:Connect(App.ShuttingDown, function()
+				self.Destroyed = true
+			end)
 		end
 		return self
 	end,
@@ -16701,7 +17830,7 @@ function Input.Inside(gui, point)
 	return point.X >= position.X and point.Y >= position.Y and point.X <= position.X + size.X and point.Y <= position.Y + size.Y
 end
 
-function Input.Secondary(button, callback)
+function Input.Secondary(button, callback, delay)
 	local began = button.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton2 then
 			callback(Input.Pointer(input))
@@ -16718,7 +17847,7 @@ function Input.Secondary(button, callback)
 					link:Disconnect()
 				end
 			end)
-			task.delay(0.45, function()
+			task.delay(delay or 0.45, function()
 				if not moved and input.UserInputState ~= Enum.UserInputState.End and not fired then
 					fired = true
 					callback(Input.Pointer(input))
@@ -24464,7 +25593,7 @@ function VirtualList.new(options)
 		Name = options.Name or "List",
 		Size = options.Size or UDim2.fromScale(1, 1),
 		Position = options.Position or UDim2.new(),
-		ScrollBarThickness = 4,
+		ScrollBarThickness = Root.IsCompact() and 10 or 4,
 		ScrollingDirection = Enum.ScrollingDirection.Y,
 		VerticalScrollBarInset = Enum.ScrollBarInset and Enum.ScrollBarInset.None or nil,
 		CanvasSize = UDim2.new(),
@@ -25938,7 +27067,6 @@ local ZH = {
 	["Zoom to"] = "缩放到",
 	["anonymous"] = "匿名函数",
 	["anonymous function"] = "匿名函数",
-	["by ServerDead"] = "作者：ServerDead",
 	["failed"] = "失败",
 	["fired"] = "已触发",
 	["getconnections unavailable"] = "getconnections 不可用",
