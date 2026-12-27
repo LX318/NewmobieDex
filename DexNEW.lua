@@ -14256,11 +14256,140 @@ local RETRY_DELAY = 1.2
 local MAX_TOOL_ROUNDS = 24
 local MAX_TOOL_RESULT = 12000
 local DEFAULT_AI_USER_AGENT = "Roblox/WinInet"
+local THINKING_LEVELS = { low = true, medium = true, high = true }
 local API_KEY_MASK = "••••••••••"
 local API_KEY_PLACEHOLDER = "API Key（本地服务可留空）"
 local API_KEY_HIDDEN_PLACEHOLDER = "API Key 已隐藏（点击眼睛）"
 local LEGACY_TOOL_SEQ = 0
 local TOOL_ID_SEQ = 0
+
+local function normalizeThinkingLevel(value)
+	if THINKING_LEVELS[value] then
+		return value
+	end
+	return "medium"
+end
+
+local function thinkingText(value)
+	if value == "low" then
+		return "低"
+	elseif value == "high" then
+		return "高"
+	end
+	return "中"
+end
+
+local function thinkingStyle(baseUrl, model)
+	local url = string.lower(tostring(baseUrl or ""))
+	local name = string.lower(tostring(model or ""))
+	if string.find(url, "openrouter.ai", 1, true) then
+		return "openrouter"
+	end
+	if string.find(url, "deepseek.com", 1, true) then
+		return "deepseek"
+	end
+	if string.find(url, "dashscope", 1, true) or string.find(url, "aliyuncs.com", 1, true) then
+		return "dashscope"
+	end
+	if string.find(name, "deepseek", 1, true) then
+		return "deepseek"
+	end
+	if string.find(name, "qwen", 1, true) then
+		return "dashscope"
+	end
+	return "standard"
+end
+
+local function applyThinking(payload, baseUrl, model, enabled, level)
+	level = normalizeThinkingLevel(level)
+	local style = thinkingStyle(baseUrl, model)
+	if style == "openrouter" then
+		if enabled then
+			payload.reasoning = { effort = level }
+		else
+			payload.reasoning = { enabled = false }
+		end
+	elseif style == "deepseek" then
+		if enabled then
+			payload.thinking = { type = "enabled" }
+			payload.reasoning_effort = level
+		else
+			payload.thinking = { type = "disabled" }
+		end
+	elseif style == "dashscope" then
+		payload.enable_thinking = enabled == true
+		if enabled then
+			payload.reasoning_effort = level
+		end
+	elseif enabled then
+		payload.reasoning_effort = level
+	end
+end
+
+local function reasoningFields(message)
+	return {
+		reasoningContent = type(message.reasoning_content) == "string" and message.reasoning_content or nil,
+		reasoning = type(message.reasoning) == "string" and message.reasoning or nil,
+		reasoningDetails = type(message.reasoning_details) == "table" and message.reasoning_details or nil,
+	}
+end
+
+local function applyReasoningFields(target, source)
+	if type(target) ~= "table" or type(source) ~= "table" then
+		return target
+	end
+	if source.reasoningContent ~= nil then
+		target.reasoning_content = source.reasoningContent
+	end
+	if source.reasoning ~= nil then
+		target.reasoning = source.reasoning
+	end
+	if source.reasoningDetails ~= nil then
+		target.reasoning_details = source.reasoningDetails
+	end
+	return target
+end
+
+local function messageHasReasoningFields(message)
+	return type(message) == "table"
+		and (message.reasoning_content ~= nil or message.reasoning ~= nil or message.reasoning_details ~= nil)
+end
+
+local function hasReasoningFields(messages)
+	if type(messages) ~= "table" then
+		return false
+	end
+	for _, message in messages do
+		if messageHasReasoningFields(message) then
+			return true
+		end
+	end
+	return false
+end
+
+local function stripReasoningFields(messages)
+	local result = {}
+	for index, message in messages do
+		if type(message) == "table" then
+			local copy = table.clone(message)
+			copy.reasoning_content = nil
+			copy.reasoning = nil
+			copy.reasoning_details = nil
+			result[index] = copy
+		else
+			result[index] = message
+		end
+	end
+	return result
+end
+
+local requestCompatibility = {
+	key = nil,
+	skipParams = false,
+	skipFields = false,
+	notified = false,
+}
+
 local CHAT_MODEL_EXCLUDE = {
 	"embed",
 	"dall-e",
@@ -14376,7 +14505,15 @@ local function pickChatModel(models)
 	return nil
 end
 
-local SYSTEM_PROMPT = [==[你现在进入独立思考模式（Independent Thinking Mode）。
+local SYSTEM_PROMPT = [==[
+你是 DeaDEX 中的 AI 助手，帮助用户编写、修改和排查 Roblox Lua 脚本。
+请优先使用中文回答。
+当你给出可执行的 Roblox Lua 代码时，请使用 ```lua 代码块。
+不要声称你已经执行了代码；代码是否执行由用户在界面中确认。
+如果信息不足，请先说明你的假设。
+]==]
+
+local THINKING_PROMPT = [==[你现在进入独立思考模式（Independent Thinking Mode）。
 
 你的任务是最大程度发挥自身的知识、推理和创造能力。
 
@@ -14393,6 +14530,12 @@ local SYSTEM_PROMPT = [==[你现在进入独立思考模式（Independent Thinki
 
 你的回答应当自然、直接、准确、有创造力，避免刻意迎合和模板化表达。
 ]==]
+
+local THINKING_LEVEL_PROMPTS = {
+	low = "本次思考程度：低。请在保证准确的前提下尽量直接，只在必要处进行简短推理。",
+	medium = "本次思考程度：中。请先梳理关键信息，再给出完整答案。",
+	high = "本次思考程度：高。请充分分析、验证结论并考虑边界情况后再作答。",
+}
 
 local function jsonEncode(value)
 	local http = Services.HttpService
@@ -14559,6 +14702,7 @@ local function extractAssistant(data)
 	end
 	local message = choice.message
 	if type(message) == "table" then
+		local fields = reasoningFields(message)
 		local content = ""
 		local raw = message.content
 		if type(raw) == "string" then
@@ -14632,10 +14776,18 @@ local function extractAssistant(data)
 				toolCalls = toolCalls,
 				rawToolCalls = #rawToolCalls > 0 and rawToolCalls or nil,
 				legacyFunctionCall = legacyFunctionCall,
+				reasoningContent = fields.reasoningContent,
+				reasoning = fields.reasoning,
+				reasoningDetails = fields.reasoningDetails,
 			}
 		end
 		if content ~= "" then
-			return { content = content }
+			return {
+				content = content,
+				reasoningContent = fields.reasoningContent,
+				reasoning = fields.reasoning,
+				reasoningDetails = fields.reasoningDetails,
+			}
 		end
 		if type(message.refusal) == "string" and message.refusal ~= "" then
 			return nil, "模型拒绝回答：" .. message.refusal
@@ -14661,6 +14813,9 @@ local function requestChat(url, config, messages, tools)
 	}
 	if type(tools) == "table" and #tools > 0 then
 		payload.tools = tools
+	end
+	if config.thinking ~= nil then
+		applyThinking(payload, config.baseUrl or url, config.model, config.thinking == true, config.thinkingLevel)
 	end
 	local body, encodeError = jsonEncode(payload)
 	if not body then
@@ -14918,6 +15073,13 @@ return {
 		if savedUserAgent == "" then
 			savedUserAgent = DEFAULT_AI_USER_AGENT
 		end
+		local savedThinking = saved.Thinking == true
+		local savedThinkingLevel = normalizeThinkingLevel(saved.ThinkingLevel)
+		local savedInjectDefaultPrompt = saved.InjectDefaultPrompt == true
+		local savedConfigCollapsed = saved.ConfigCollapsed
+		if type(savedConfigCollapsed) ~= "boolean" then
+			savedConfigCollapsed = savedEnabled and savedBaseUrl ~= "" and savedModel ~= ""
+		end
 
 		local window = Window.new({
 			Id = "ai",
@@ -14942,6 +15104,10 @@ return {
 			Enabled = savedEnabled,
 			ApiKeyValue = savedApiKey,
 			ApiKeyHidden = true,
+			Thinking = savedThinking,
+			ThinkingLevel = savedThinkingLevel,
+			InjectDefaultPrompt = savedInjectDefaultPrompt,
+			ConfigCollapsed = savedConfigCollapsed,
 		}
 		local DexData = getDexData()
 		if DexData and DexData.Start then
@@ -14954,6 +15120,21 @@ return {
 				self:OpenPromptPicker()
 			end,
 		})
+		self.DefaultPromptAction = window:AddAction({
+			Icon = "file-text",
+			Tooltip = "注入/取消默认提示词",
+			Callback = function()
+				if self.Busy or self.ModelBusy then
+					Toast.Info("AI", "请等待当前操作完成")
+					return
+				end
+				self.InjectDefaultPrompt = not self.InjectDefaultPrompt
+				self:SaveConfig()
+				self.DefaultPromptAction:SetActive(self.InjectDefaultPrompt == true)
+				Toast.Info("AI", self.InjectDefaultPrompt and "已注入默认提示词" or "已停止注入默认提示词")
+			end,
+		})
+		self.DefaultPromptAction:SetActive(savedInjectDefaultPrompt == true)
 
 		local config = Create.New("Frame", {
 			Name = "Config",
@@ -15022,6 +15203,35 @@ return {
 			Position = UDim2.fromOffset(10, 118),
 			Parent = config,
 		})
+		self.ThinkingLabel = Create.New("TextLabel", {
+			Position = UDim2.fromOffset(10, 154),
+			Size = UDim2.fromOffset(56, 26),
+			Text = "思考模式",
+			TextSize = 12,
+			TextColor3 = Theme.T("Muted"),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Parent = config,
+		})
+		self.ThinkingSwitch = Switch.new({
+			Value = savedThinking,
+			Position = UDim2.fromOffset(70, 159),
+			Parent = config,
+			Callback = function(value)
+				self.Thinking = value == true
+				self:SaveConfig()
+			end,
+		})
+		self.ThinkingLevelButton = Button.new({
+			Text = "思考程度：" .. thinkingText(savedThinkingLevel),
+			TextSize = 12,
+			Height = 26,
+			Size = UDim2.fromOffset(120, 26),
+			Parent = config,
+			Callback = function()
+				self:OpenThinkingLevelPicker()
+			end,
+		})
+		self.ThinkingLevelButton.Instance.Position = UDim2.fromOffset(108, 154)
 		self.StatusLabel = Create.New("TextLabel", {
 			Position = UDim2.fromOffset(10, 118),
 			Size = UDim2.new(1, -20, 0, 18),
@@ -15078,7 +15288,7 @@ return {
 		})
 		Create.New("TextLabel", {
 			Position = UDim2.fromOffset(12, 0),
-			Size = UDim2.new(1, -146, 1, 0),
+			Size = UDim2.new(1, -200, 1, 0),
 			Text = "对话",
 			TextSize = 13,
 			FontFace = Theme.FontBold,
@@ -15129,6 +15339,20 @@ return {
 				end
 			end,
 		})
+		self.ConfigToggleButton = Button.new({
+			Text = savedConfigCollapsed and "展开" or "收起",
+			Variant = "Ghost",
+			TextSize = 11,
+			Height = 22,
+			Size = UDim2.fromOffset(48, 22),
+			Tooltip = "收起或展开配置栏",
+			Parent = header,
+			Callback = function()
+				self:ToggleConfigCollapsed()
+			end,
+		})
+		self.ConfigToggleButton.Instance.AnchorPoint = Vector2.new(1, 0.5)
+		self.ConfigToggleButton.Instance.Position = UDim2.new(1, -140, 0.5, 0)
 		self.ClearButton = Button.Icon({
 			Icon = "trash-2",
 			Size = 26,
@@ -15673,6 +15897,10 @@ return {
 				Prompt = self.PromptName or "",
 				Enabled = self.Enabled == true,
 				UserAgent = self:GetUserAgent(),
+				Thinking = self.Thinking == true,
+				ThinkingLevel = normalizeThinkingLevel(self.ThinkingLevel),
+				InjectDefaultPrompt = self.InjectDefaultPrompt == true,
+				ConfigCollapsed = self.ConfigCollapsed == true,
 			})
 		end
 
@@ -15697,6 +15925,27 @@ return {
 						self.StatusLabel.Text = "已选择模型：" .. tostring(value)
 						Theme.Bind(self.StatusLabel, "TextColor3", "Muted")
 					end
+				end,
+			})
+		end
+
+		function self:OpenThinkingLevelPicker()
+			local items = {
+				{ Text = "低", Value = "low" },
+				{ Text = "中", Value = "medium" },
+				{ Text = "高", Value = "high" },
+			}
+			Picker.Open({
+				Items = items,
+				Selected = self.ThinkingLevel,
+				Translate = false,
+				Search = false,
+				Width = 170,
+				Anchor = self.ThinkingLevelButton.Instance,
+				Callback = function(value)
+					self.ThinkingLevel = normalizeThinkingLevel(value)
+					self.ThinkingLevelButton:SetText("思考程度：" .. thinkingText(self.ThinkingLevel))
+					self:SaveConfig()
 				end,
 			})
 		end
@@ -15897,15 +16146,98 @@ return {
 				apiKey = apiKey,
 				model = model,
 				userAgent = self:GetUserAgent(),
+				thinking = self.Thinking == true,
+				thinkingLevel = normalizeThinkingLevel(self.ThinkingLevel),
 			}
+			local compatKey = table.concat({
+				tostring(config.baseUrl or ""),
+				tostring(config.model or ""),
+				tostring(config.userAgent or ""),
+				config.thinking and "1" or "0",
+				tostring(config.thinkingLevel or ""),
+			}, "\n")
+			if requestCompatibility.key ~= compatKey then
+				requestCompatibility.key = compatKey
+				requestCompatibility.skipParams = false
+				requestCompatibility.skipFields = false
+				requestCompatibility.notified = false
+			end
+			local style = thinkingStyle(baseUrl, model)
+			local baseUseParams = not requestCompatibility.skipParams
+				and (config.thinking == true or style ~= "standard")
+			local baseUseFields = not requestCompatibility.skipFields
+			local fieldsPresent = baseUseFields and hasReasoningFields(messages)
+			local candidates = {}
+			local seenCandidates = {}
+			local function addCandidate(useParams, useFields)
+				local candidateKey = (useParams and "1" or "0") .. (useFields and "1" or "0")
+				if not seenCandidates[candidateKey] then
+					seenCandidates[candidateKey] = true
+					table.insert(candidates, { params = useParams, fields = useFields })
+				end
+			end
+			addCandidate(baseUseParams, baseUseFields)
+			if baseUseParams then
+				addCandidate(false, baseUseFields)
+			end
+			if fieldsPresent then
+				addCandidate(baseUseParams, false)
+				if baseUseParams then
+					addCandidate(false, false)
+				end
+			end
+			local strippedMessages
 			local lastError, lastStatus
 			for _, url in urls do
-				local message, err, status = requestChat(url, config, messages, tools)
-				if message then
-					return message
+				local endpointError, endpointStatus
+				for _, candidate in candidates do
+					local tryConfig = config
+					if not candidate.params then
+						tryConfig = table.clone(config)
+						tryConfig.thinking = nil
+					end
+					local tryMessages = messages
+					if not candidate.fields then
+						strippedMessages = strippedMessages or stripReasoningFields(messages)
+						tryMessages = strippedMessages
+					end
+					local message, err, status = requestChat(url, tryConfig, tryMessages, tools)
+					if message then
+						local changed = false
+						if baseUseParams and not candidate.params then
+							requestCompatibility.skipParams = true
+							changed = true
+						end
+						if baseUseFields and not candidate.fields then
+							requestCompatibility.skipFields = true
+							changed = true
+						end
+						if changed then
+							local reason
+							if requestCompatibility.skipParams and requestCompatibility.skipFields then
+								reason = "思考参数和推理字段"
+							elseif requestCompatibility.skipParams then
+								reason = "思考参数"
+							else
+								reason = "推理字段"
+							end
+							if self.LogActivity then
+								pcall(self.LogActivity, self, "当前接口不接受" .. reason .. "，已自动使用兼容请求")
+							end
+							if config.thinking == true and not requestCompatibility.notified then
+								requestCompatibility.notified = true
+								Toast.Warn("AI", "当前接口不接受思考设置，已自动兼容")
+							end
+						end
+						return message
+					end
+					endpointError, endpointStatus = err or "请求失败", status
+					if status ~= 400 and status ~= 422 then
+						break
+					end
 				end
-				lastError, lastStatus = err or "请求失败", status
-				if status ~= 404 and status ~= 405 then
+				lastError, lastStatus = endpointError, endpointStatus
+				if lastStatus ~= 404 and lastStatus ~= 405 then
 					break
 				end
 			end
@@ -15995,24 +16327,42 @@ return {
 					end
 				end
 			end
-			local systemContent = SYSTEM_PROMPT
-			if toolList and dexInstructions and dexInstructions ~= "" then
-				systemContent ..= "\n\n" .. dexInstructions
-			end
-			if dexContext and dexContext ~= "" then
-				systemContent ..= "\n\n当前 DeaDEX 上下文（以工具查询结果为准）：\n" .. dexContext
+			local systemContent = ""
+			if self.InjectDefaultPrompt then
+				systemContent = SYSTEM_PROMPT
+				if self.Thinking then
+					local thinkingLevel = normalizeThinkingLevel(self.ThinkingLevel)
+					systemContent ..= "\n\n" .. THINKING_PROMPT
+					systemContent ..= "\n\n" .. (THINKING_LEVEL_PROMPTS[thinkingLevel] or THINKING_LEVEL_PROMPTS.medium)
+				end
+				if toolList and dexInstructions and dexInstructions ~= "" then
+					systemContent ..= "\n\n" .. dexInstructions
+				end
+				if dexContext and dexContext ~= "" then
+					systemContent ..= "\n\n当前 DeaDEX 上下文（以工具查询结果为准）：\n" .. dexContext
+				end
 			end
 			if self.PromptName ~= "" and dexModule and dexModule.ReadPrompt then
 				local okPrompt, promptText = pcall(dexModule.ReadPrompt, self.PromptName)
 				if okPrompt and type(promptText) == "string" and promptText ~= "" then
-					systemContent ..= "\n\n用户选择的提示词预设（" .. self.PromptName .. "）：\n" .. Util.Truncate(promptText, 20000)
+					if systemContent ~= "" then
+						systemContent ..= "\n\n"
+					end
+					systemContent ..= "用户选择的提示词预设（" .. self.PromptName .. "）：\n" .. Util.Truncate(promptText, 20000)
 				end
 			end
-			local messages = { { role = "system", content = systemContent } }
+			local messages = {}
+			if systemContent ~= "" then
+				table.insert(messages, { role = "system", content = systemContent })
+			end
 			local first = math.max(1, #self.History - MAX_CONTEXT + 1)
 			for index = first, #self.History do
 				local entry = self.History[index]
-				table.insert(messages, { role = entry.role, content = entry.content })
+				local item = { role = entry.role, content = entry.content }
+				if entry.reasoningFor == nil or entry.reasoningFor == baseUrl then
+					applyReasoningFields(item, entry)
+				end
+				table.insert(messages, item)
 			end
 			local focusBefore = dexModule and dexModule.FocusSerial or 0
 			local toolTrace = {}
@@ -16077,13 +16427,27 @@ return {
 				end
 
 				local finalContent, finalError
+				local finalReasoningContent, finalReasoning, finalReasoningDetails
 				for round = 1, MAX_TOOL_ROUNDS + 1 do
 					local lastRound = round > MAX_TOOL_ROUNDS
 					if lastRound then
 						useTools = false
-						if apiMessages[1] and type(apiMessages[1].content) == "string" then
-							apiMessages[1].content = apiMessages[1].content
-								.. "\n\n【工具调用已达本轮上限】请直接基于已获得的结果回答用户，不要再调用工具；如果仍缺少关键数据，请说明还需要用户补充什么。"
+						local limitNotice = "【工具调用已达本轮上限】请直接基于已获得的结果回答用户，不要再调用工具；如果仍缺少关键数据，请说明还需要用户补充什么。"
+						local systemEntry
+						for _, entry in apiMessages do
+							if type(entry) == "table" and entry.role == "system" then
+								systemEntry = entry
+								break
+							end
+						end
+						if systemEntry then
+							if type(systemEntry.content) == "string" then
+								systemEntry.content ..= "\n\n" .. limitNotice
+							else
+								systemEntry.content = limitNotice
+							end
+						else
+							table.insert(apiMessages, 1, { role = "system", content = limitNotice })
 						end
 						self.StatusLabel.Text = "工具调用达到上限，正在整理回答..."
 						Theme.Bind(self.StatusLabel, "TextColor3", "Muted")
@@ -16100,6 +16464,9 @@ return {
 						if lastRound then
 							if type(message.content) == "string" and message.content ~= "" then
 								finalContent = message.content
+								finalReasoningContent = message.reasoningContent
+								finalReasoning = message.reasoning
+								finalReasoningDetails = message.reasoningDetails
 							else
 								finalError = "模型在工具调用上限后仍要求调用工具"
 							end
@@ -16121,6 +16488,7 @@ return {
 						else
 							assistantMessage = { role = "assistant", content = message.content or "" }
 						end
+						applyReasoningFields(assistantMessage, message)
 						table.insert(apiMessages, assistantMessage)
 						local dex = getDexData()
 						self:SetActivityCurrent("正在查询 DeaDEX...", "Accent")
@@ -16203,6 +16571,9 @@ return {
 					else
 						if type(message.content) == "string" and message.content ~= "" then
 							finalContent = message.content
+							finalReasoningContent = message.reasoningContent
+							finalReasoning = message.reasoning
+							finalReasoningDetails = message.reasoningDetails
 						else
 							finalError = "API 返回了空回复"
 						end
@@ -16233,7 +16604,20 @@ return {
 							.. "\n\n【内部 DEX 查询记录，仅用于延续上下文，不要向用户展示】\n"
 							.. cutText(table.concat(toolTrace, "\n"), 4000)
 					end
-					table.insert(self.History, { role = "assistant", content = historyContent })
+					local historyEntry = { role = "assistant", content = historyContent }
+					if finalReasoningContent ~= nil then
+						historyEntry.reasoningContent = finalReasoningContent
+					end
+					if finalReasoning ~= nil then
+						historyEntry.reasoning = finalReasoning
+					end
+					if finalReasoningDetails ~= nil then
+						historyEntry.reasoningDetails = finalReasoningDetails
+					end
+					if finalReasoningContent ~= nil or finalReasoning ~= nil or finalReasoningDetails ~= nil then
+						historyEntry.reasoningFor = baseUrl
+					end
+					table.insert(self.History, historyEntry)
 					self.StatusLabel.Text = "已收到回复"
 					Theme.Bind(self.StatusLabel, "TextColor3", "Muted")
 					self:SetActivityCurrent("已完成", "Success")
@@ -16255,9 +16639,11 @@ return {
 		local function layout()
 			local screen = Root.ViewportSize()
 			local portrait = Root.IsCompact() and screen.X < screen.Y
+			self.ConfigToggleButton:SetText(self.ConfigCollapsed and "展开" or "收起")
+			config.Visible = not self.ConfigCollapsed
 			if portrait then
 				config.Position = UDim2.fromOffset(8, 8)
-				config.Size = UDim2.new(0.75, -12, 0, 214)
+				config.Size = UDim2.new(0.75, -12, 0, 250)
 				self.BaseUrlField.Instance.Position = UDim2.fromOffset(10, 10)
 				self.BaseUrlField.Instance.Size = UDim2.new(1, -20, 0, 30)
 				self.ApiKeyField.Instance.Position = UDim2.fromOffset(10, 46)
@@ -16266,18 +16652,21 @@ return {
 				self.ModelField.Instance.Size = UDim2.new(1, -20, 0, 30)
 				self.UserAgentField.Instance.Position = UDim2.fromOffset(10, 118)
 				self.UserAgentField.Instance.Size = UDim2.new(1, -20, 0, 30)
-				self.DetectButton.Instance.Position = UDim2.fromOffset(10, 154)
-				self.RetrySwitch.Instance.Position = UDim2.fromOffset(116, 158)
-				self.RetryLabel.Position = UDim2.fromOffset(150, 154)
-				self.StatusLabel.Position = UDim2.fromOffset(10, 186)
+				self.ThinkingLabel.Position = UDim2.fromOffset(10, 154)
+				self.ThinkingSwitch.Instance.Position = UDim2.fromOffset(70, 159)
+				self.ThinkingLevelButton.Instance.Position = UDim2.fromOffset(108, 154)
+				self.DetectButton.Instance.Position = UDim2.fromOffset(10, 190)
+				self.RetrySwitch.Instance.Position = UDim2.fromOffset(116, 194)
+				self.RetryLabel.Position = UDim2.fromOffset(150, 190)
+				self.StatusLabel.Position = UDim2.fromOffset(10, 222)
 				self.StatusLabel.Size = UDim2.new(1, -20, 0, 18)
-				self.ChatFrame.Position = UDim2.fromOffset(8, 230)
-				self.ChatFrame.Size = UDim2.new(0.75, -12, 1, -238)
+				self.ChatFrame.Position = UDim2.fromOffset(8, 266)
+				self.ChatFrame.Size = UDim2.new(0.75, -12, 1, -274)
 				self.ActivityFrame.Position = UDim2.new(0.75, 4, 0, 8)
 				self.ActivityFrame.Size = UDim2.new(0.25, -12, 1, -16)
 			else
 				config.Position = UDim2.fromOffset(8, 8)
-				config.Size = UDim2.new(0.75, -12, 0, 118)
+				config.Size = UDim2.new(0.75, -12, 0, 154)
 				self.BaseUrlField.Instance.Position = UDim2.fromOffset(10, 10)
 				self.BaseUrlField.Instance.Size = UDim2.new(0.38, -14, 0, 30)
 				self.ApiKeyField.Instance.Position = UDim2.new(0.38, 4, 0, 10)
@@ -16286,19 +16675,32 @@ return {
 				self.ModelField.Instance.Size = UDim2.new(0.28, -16, 0, 30)
 				self.UserAgentField.Instance.Position = UDim2.fromOffset(10, 46)
 				self.UserAgentField.Instance.Size = UDim2.new(1, -20, 0, 30)
-				self.DetectButton.Instance.Position = UDim2.fromOffset(10, 82)
-				self.RetrySwitch.Instance.Position = UDim2.fromOffset(116, 86)
-				self.RetryLabel.Position = UDim2.fromOffset(150, 82)
-				self.StatusLabel.Position = UDim2.fromOffset(220, 82)
+				self.ThinkingLabel.Position = UDim2.fromOffset(10, 82)
+				self.ThinkingSwitch.Instance.Position = UDim2.fromOffset(70, 87)
+				self.ThinkingLevelButton.Instance.Position = UDim2.fromOffset(108, 82)
+				self.DetectButton.Instance.Position = UDim2.fromOffset(10, 118)
+				self.RetrySwitch.Instance.Position = UDim2.fromOffset(116, 122)
+				self.RetryLabel.Position = UDim2.fromOffset(150, 118)
+				self.StatusLabel.Position = UDim2.fromOffset(220, 118)
 				self.StatusLabel.Size = UDim2.new(1, -230, 0, 26)
-				self.ChatFrame.Position = UDim2.fromOffset(8, 134)
-				self.ChatFrame.Size = UDim2.new(0.75, -12, 1, -142)
+				self.ChatFrame.Position = UDim2.fromOffset(8, 170)
+				self.ChatFrame.Size = UDim2.new(0.75, -12, 1, -178)
 				self.ActivityFrame.Position = UDim2.new(0.75, 4, 0, 8)
 				self.ActivityFrame.Size = UDim2.new(0.25, -12, 1, -16)
+			end
+			if self.ConfigCollapsed then
+				self.ChatFrame.Position = UDim2.fromOffset(8, 8)
+				self.ChatFrame.Size = UDim2.new(0.75, -12, 1, -16)
 			end
 			self.ChatScroll.ScrollBarThickness = Root.IsCompact() and 10 or 4
 			self.ActivityScroll.ScrollBarThickness = Root.IsCompact() and 8 or 3
 			self:ScrollBottom()
+		end
+
+		function self:ToggleConfigCollapsed()
+			self.ConfigCollapsed = not self.ConfigCollapsed
+			self:SaveConfig()
+			layout()
 		end
 
 		self.BaseUrlField.Submitted:Connect(function()
@@ -16337,7 +16739,7 @@ return {
 		self:ApplyEnabled()
 		self:ApplyApiKeyVisibility()
 		if self.Enabled then
-			self:ShowMessage("system", "填写 Base URL、API Key（可选，默认隐藏）、模型和 User-Agent（默认 Roblox/WinInet）后开始对话；右侧会实时显示当前步骤。AI 可以只读查询 DEX 与事件，查看实例时会高亮并打开 3D 预览；右上角提示词图标管理预设。AI 生成的代码只会在你确认后执行。")
+			self:ShowMessage("system", "填写 Base URL、API Key（可选，默认隐藏）、模型和 User-Agent（默认 Roblox/WinInet）。默认不注入系统提示词，点击窗口右上角文件图标按钮可注入/取消默认提示词；思考模式默认关闭，展开配置区后可开启并选择程度；对话标题右侧可收起/展开配置栏。右侧会实时显示当前步骤。AI 可以只读查询 DEX 与事件，查看实例时会高亮并打开 3D 预览；右上角星形图标管理提示词预设。AI 生成的代码只会在你确认后执行。")
 		else
 			self:ShowMessage("system", "AI 功能默认已关闭。在对话标题栏打开“启用 AI”开关后，模型识别、对话和 DEX 工具才会开始工作。")
 		end
@@ -31120,7 +31522,7 @@ local ZH = {
 	["open script"] = "已打开的脚本",
 	["true, 5, text, 1,2,3"] = "true, 5, 文本, 1,2,3",
 	["unknown"] = "未知",
-	["waiting for respopse"] = "等待响应",
+	["waiting for response"] = "等待响应",
 }
 
 function Lang.T(text)
