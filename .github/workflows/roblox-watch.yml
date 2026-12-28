@@ -7,6 +7,12 @@ on:
 
   workflow_dispatch:
     inputs:
+      send_status_report:
+        description: '汇报所有监控游戏的当前状态'
+        required: false
+        type: boolean
+        default: false
+
       test_notify:
         description: '发送 QQ 测试消息'
         required: false
@@ -25,7 +31,8 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: 恢复上次监控记录
+      # 恢复历史状态
+      - name: 恢复监控记录
         uses: actions/cache/restore@v4
         with:
           path: roblox-state.json
@@ -33,10 +40,12 @@ jobs:
           restore-keys: |
             roblox-state-
 
-      - name: 检测 Roblox 游戏状态
+      # 获取 Roblox 游戏信息
+      - name: 检测游戏状态
         id: check
         env:
           UNIVERSE_IDS: ${{ vars.ROBLOX_UNIVERSE_IDS }}
+          SEND_STATUS: ${{ inputs.send_status_report }}
         shell: bash
         run: |
           python3 <<'PY'
@@ -52,7 +61,7 @@ jobs:
           ]
 
           if not ids:
-              raise ValueError("请配置 ROBLOX_UNIVERSE_IDS")
+              raise ValueError("未配置 ROBLOX_UNIVERSE_IDS")
 
           url = (
               "https://games.roblox.com/v1/games"
@@ -73,11 +82,12 @@ jobs:
           path = Path("roblox-state.json")
           old = json.loads(path.read_text()) if path.exists() else {}
 
-          new = dict(old)
-          messages = []
+          first_run = not old
+          force_report = os.environ.get("SEND_STATUS") == "true"
 
-          messages.append("🐟 大肥鱼 · Roblox 游戏监控报告")
-          messages.append("本次检测已完成，以下是游戏当前状态：")
+          new = dict(old)
+          status_messages = []
+          update_messages = []
 
           for game in games:
               uid = str(game["id"])
@@ -85,27 +95,30 @@ jobs:
               name = game["name"]
               place_id = game["rootPlaceId"]
 
+              link = f"https://www.roblox.com/games/{place_id}"
+
               if uid not in old:
-                  messages.append(
-                      f"\n🆕 新增监控：{name}\n"
+                  status_messages.append(
+                      f"🆕 新增监控：{name}\n"
                       f"当前更新时间：{updated}\n"
-                      f"游戏链接：https://www.roblox.com/games/{place_id}"
+                      f"游戏链接：{link}"
                   )
 
               elif old[uid] != updated:
-                  messages.append(
-                      f"\n🎉 检测到游戏更新！\n"
+                  update_messages.append(
+                      f"🎉 检测到游戏更新！\n"
                       f"游戏：{name}\n"
                       f"更新时间：{updated}\n"
                       f"更新内容：暂未获取到官方更新日志\n"
-                      f"游戏链接：https://www.roblox.com/games/{place_id}"
+                      f"游戏链接：{link}"
                   )
 
-              else:
-                  messages.append(
-                      f"\n✅ {name}\n"
+              elif first_run or force_report:
+                  status_messages.append(
+                      f"✅ {name}\n"
                       f"当前更新时间：{updated}\n"
-                      f"状态：暂未发现更新时间变化"
+                      f"状态：暂未发现更新时间变化\n"
+                      f"游戏链接：{link}"
                   )
 
               new[uid] = updated
@@ -113,22 +126,47 @@ jobs:
           changed = new != old
 
           path.write_text(
-              json.dumps(new, ensure_ascii=False)
+              json.dumps(new, ensure_ascii=False, indent=2)
           )
+
+          messages = []
+
+          if first_run or force_report:
+              messages.append(
+                  "🐟 大肥鱼 · Roblox 当前状态报告\n"
+                  "━━━━━━━━━━━━━━\n"
+                  "以下是本次监控游戏的状态：\n\n"
+                  + "\n\n".join(status_messages)
+              )
+
+          if update_messages:
+              messages.append(
+                  "🎮 Roblox 游戏更新提醒\n"
+                  "━━━━━━━━━━━━━━\n\n"
+                  + "\n\n".join(update_messages)
+              )
+
+          message = "\n\n".join(messages)
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"changed={'true' if changed else 'false'}\n")
-              f.write("notify=true\n")
+              f.write(f"notify={'true' if message else 'false'}\n")
               f.write("message<<EOF\n")
-              f.write("\n".join(messages))
+              f.write(message)
               f.write("\nEOF\n")
 
           print(f"成功检查 {len(games)} 个游戏")
+
           for game in games:
               print(f"已检查：{game['name']}")
 
+          print(f"首次运行：{first_run}")
+          print(f"强制状态汇报：{force_report}")
+          print(f"检测到更新时间变化：{len(update_messages)}")
+
           PY
 
+      # QQ 推送
       - name: 发送 QQ 群通知
         if: steps.check.outputs.notify == 'true' || inputs.test_notify == true
         uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
@@ -138,6 +176,7 @@ jobs:
           group_openid: ${{ secrets.QQ_GROUP_OPENID }}
           message: ${{ inputs.test_notify == true && '🐟 大肥鱼机器人测试成功！QQ 群消息推送功能正常。' || steps.check.outputs.message }}
 
+      # 保存监控记录
       - name: 保存最新监控记录
         if: steps.check.outputs.changed == 'true'
         uses: actions/cache/save@v4
