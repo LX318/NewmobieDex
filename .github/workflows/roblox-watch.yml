@@ -27,8 +27,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  monitor:
+
+  # 第一阶段：检测游戏、获取图片、生成通知列表
+  prepare:
     runs-on: ubuntu-latest
+
+    outputs:
+      notify_matrix: ${{ steps.check.outputs.matrix }}
+      has_notifications: ${{ steps.check.outputs.has_notifications }}
 
     steps:
       - name: 恢复监控记录
@@ -50,133 +56,199 @@ jobs:
           import json
           import os
           import urllib.request
+          import urllib.parse
           from pathlib import Path
+
+          def request_json(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0"}
+              )
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+          def get_thumbnail(uid):
+              try:
+                  params = urllib.parse.urlencode({
+                      "universeIds": uid,
+                      "countPerUniverse": 1,
+                      "defaults": "true",
+                      "size": "768x432",
+                      "format": "Png",
+                      "isCircular": "false"
+                  })
+
+                  url = (
+                      "https://thumbnails.roblox.com/"
+                      "v1/games/multiget/thumbnails?"
+                      + params
+                  )
+
+                  result = request_json(url)
+
+                  for item in result.get("data", []):
+                      for thumbnail in item.get("thumbnails", []):
+                          image_url = thumbnail.get("imageUrl")
+                          if image_url:
+                              return image_url
+
+              except Exception as e:
+                  print(f"图片获取失败 {uid}: {e}")
+
+              return ""
 
           ids = [
               x.strip()
-              for x in os.environ.get("UNIVERSE_IDS", "").split(",")
+              for x in os.environ.get(
+                  "UNIVERSE_IDS", ""
+              ).split(",")
               if x.strip()
           ]
 
           if not ids:
-              raise ValueError("未配置 ROBLOX_UNIVERSE_IDS")
+              raise ValueError(
+                  "未配置 ROBLOX_UNIVERSE_IDS"
+              )
 
           url = (
               "https://games.roblox.com/v1/games"
               "?universeIds=" + ",".join(ids)
           )
 
-          request = urllib.request.Request(
-              url,
-              headers={"User-Agent": "Mozilla/5.0"}
-          )
-
-          with urllib.request.urlopen(request, timeout=30) as response:
-              games = json.load(response)["data"]
+          result = request_json(url)
+          games = result.get("data", [])
 
           if not games:
-              raise RuntimeError("Roblox 未返回游戏数据")
+              raise RuntimeError(
+                  "Roblox 未返回游戏数据"
+              )
 
           path = Path("roblox-state.json")
-          old = json.loads(path.read_text()) if path.exists() else {}
+
+          old = (
+              json.loads(path.read_text())
+              if path.exists()
+              else {}
+          )
 
           first_run = not old
-          force_report = os.environ.get("SEND_STATUS", "").lower() == "true"
+
+          force_report = (
+              os.environ.get("SEND_STATUS", "").lower()
+              == "true"
+          )
 
           new = dict(old)
-          status_messages = []
-          update_messages = []
-          new_game_messages = []
+          notifications = []
 
           for game in games:
               uid = str(game["id"])
               updated = game["updated"]
               name = game["name"]
               place_id = game["rootPlaceId"]
-              link = f"https://www.roblox.com/games/{place_id}"
+
+              link = (
+                  f"https://www.roblox.com/games/{place_id}"
+              )
 
               is_new = uid not in old
-              changed_time = not is_new and old[uid] != updated
+
+              changed_time = (
+                  not is_new
+                  and old[uid] != updated
+              )
+
+              message = None
 
               if first_run or force_report:
-                  status_messages.append(
-                      f"🎮 {name}\n"
-                      f"当前更新时间：{updated}\n"
-                      f"状态：{'新增监控' if is_new else '已纳入监控'}\n"
-                      f"游戏链接：{link}"
+                  message = (
+                      "🐟 大肥鱼 · Roblox 当前状态报告\n"
+                      "━━━━━━━━━━━━━━\n"
+                      f"🎮 游戏：{name}\n"
+                      f"🕒 当前更新时间：{updated}\n"
+                      f"📌 状态：{'新增监控' if is_new else '已纳入监控'}\n"
+                      f"🔗 游戏链接：{link}"
                   )
 
               elif is_new:
-                  new_game_messages.append(
-                      f"🆕 新增监控游戏：{name}\n"
-                      f"当前更新时间：{updated}\n"
-                      f"游戏链接：{link}"
+                  message = (
+                      "🆕 Roblox 新增监控游戏\n"
+                      "━━━━━━━━━━━━━━\n"
+                      f"🎮 游戏：{name}\n"
+                      f"🕒 当前更新时间：{updated}\n"
+                      f"🔗 游戏链接：{link}"
                   )
 
               elif changed_time:
-                  update_messages.append(
-                      f"🎉 检测到游戏更新！\n"
-                      f"游戏：{name}\n"
-                      f"更新时间：{updated}\n"
-                      f"更新内容：暂未获取到官方更新日志\n"
-                      f"游戏链接：{link}"
+                  message = (
+                      "🎉 Roblox 游戏更新提醒\n"
+                      "━━━━━━━━━━━━━━\n"
+                      f"🎮 游戏：{name}\n"
+                      f"🕒 更新时间：{updated}\n"
+                      "📝 更新内容：暂未获取到官方更新日志\n"
+                      f"🔗 游戏链接：{link}"
                   )
+
+              if message:
+                  print(f"准备通知：{name}")
+
+                  thumbnail_url = get_thumbnail(uid)
+
+                  if thumbnail_url:
+                      print(f"已获取横幅：{name}")
+                  else:
+                      print(f"没有可用横幅：{name}")
+
+                  notifications.append({
+                      "name": name,
+                      "message": message,
+                      "thumbnail_url": thumbnail_url
+                  })
 
               new[uid] = updated
 
           changed = new != old
 
           path.write_text(
-              json.dumps(new, ensure_ascii=False, indent=2)
+              json.dumps(
+                  new,
+                  ensure_ascii=False,
+                  indent=2
+              )
           )
 
-          messages = []
+          matrix = json.dumps(
+              notifications,
+              ensure_ascii=True,
+              separators=(",", ":")
+          )
 
-          if first_run or force_report:
-              messages.append(
-                  "🐟 大肥鱼 · Roblox 当前状态报告\n"
-                  "━━━━━━━━━━━━━━\n"
-                  + "\n\n".join(status_messages)
-              )
-
-          if new_game_messages:
-              messages.append(
-                  "🆕 Roblox 新增监控游戏\n"
-                  "━━━━━━━━━━━━━━\n"
-                  + "\n\n".join(new_game_messages)
-              )
-
-          if update_messages:
-              messages.append(
-                  "🎮 Roblox 游戏更新提醒\n"
-                  "━━━━━━━━━━━━━━\n"
-                  + "\n\n".join(update_messages)
-              )
-
-          message = "\n\n".join(messages)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"changed={'true' if changed else 'false'}\n")
-              f.write(f"notify={'true' if message else 'false'}\n")
-              f.write("message<<EOF\n")
-              f.write(message)
+          with open(
+              os.environ["GITHUB_OUTPUT"], "a"
+          ) as f:
+              f.write("matrix<<EOF\n")
+              f.write(matrix)
               f.write("\nEOF\n")
 
-          print(f"成功检查 {len(games)} 个游戏")
-          print(f"首次运行：{first_run}")
-          print(f"强制状态汇报：{force_report}")
-          print(f"新增游戏：{len(new_game_messages)}")
-          print(f"游戏更新：{len(update_messages)}")
-          PY
+              f.write(
+                  "has_notifications="
+                  + ("true" if notifications else "false")
+                  + "\n"
+              )
 
-      - name: 发送 QQ 群通知
-        if: steps.check.outputs.notify == 'true' || inputs.test_notify == true
-        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
-        with:
-          appid: ${{ secrets.QQ_APPID }}
-          secret: ${{ secrets.QQ_SECRET }}
-          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
-          message: ${{ inputs.test_notify == true && '🐟 大肥鱼机器人测试成功！QQ 群消息推送功能正常。' || steps.check.outputs.message }}
+              f.write(
+                  "changed="
+                  + ("true" if changed else "false")
+                  + "\n"
+              )
+
+          print(f"成功检查游戏：{len(games)}")
+          print(f"首次运行：{first_run}")
+          print(f"手动汇报：{force_report}")
+          print(f"生成通知：{len(notifications)}")
+          print(f"监控记录变化：{changed}")
+
+          PY
 
       - name: 保存最新监控记录
         if: steps.check.outputs.changed == 'true'
@@ -184,3 +256,84 @@ jobs:
         with:
           path: roblox-state.json
           key: roblox-state-${{ github.run_id }}
+
+  # 第二阶段：每个游戏单独发送一条通知
+  notify:
+    needs: prepare
+
+    if: >-
+      needs.prepare.outputs.has_notifications == 'true'
+      && inputs.test_notify != true
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.notify_matrix) }}
+
+    steps:
+      - name: 下载游戏横幅
+        id: image
+        env:
+          THUMBNAIL_URL: ${{ matrix.thumbnail_url }}
+        shell: bash
+        run: |
+          if [ -z "$THUMBNAIL_URL" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "没有可用图片，使用纯文字通知"
+            exit 0
+          fi
+
+          if curl -fLsS \
+            --retry 2 \
+            --max-time 30 \
+            "$THUMBNAIL_URL" \
+            -o game-thumbnail.png \
+            && [ -s game-thumbnail.png ]; then
+
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "横幅下载成功"
+
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "横幅下载失败，使用纯文字通知"
+          fi
+
+      # 有图片：文字与图片一起发送
+      - name: 发送游戏通知（带图片）
+        if: steps.image.outputs.ready == 'true'
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: ${{ matrix.message }}
+          file_path: game-thumbnail.png
+          file_type: image
+          file_name: game-thumbnail.png
+
+      # 没有图片：正常发送文字
+      - name: 发送游戏通知（纯文字）
+        if: steps.image.outputs.ready != 'true'
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: ${{ matrix.message }}
+
+  # 独立测试：不触发游戏通知
+  test:
+    if: inputs.test_notify == true
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 发送 QQ 测试消息
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: '🐟 大肥鱼机器人测试成功！QQ 群消息推送功能正常。'
