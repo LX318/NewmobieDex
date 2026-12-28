@@ -1,0 +1,30 @@
+name: QQ Notify
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send QQ group notification
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: |
+            ## 📦 NewmobieDex 更新通知
+            - **事件**: ${{ github.event_name }}
+            - **分支**: ${{ github.ref_name }}
+            - **提交**: `${{ github.sha }}`
+            - **操作者**: ${{ github.actor }}
+            - **说明**: ${{ github.event.head_commit.message || '手动触发测试' }}
+            - **详情**: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
