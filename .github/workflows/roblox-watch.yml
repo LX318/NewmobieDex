@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+  inputs:
+    test_notify:
+      description: '发送 QQ 测试消息'
+      required: false
+      type: boolean
+      default: false:
 
 permissions:
   contents: read
