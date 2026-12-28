@@ -1,0 +1,122 @@
+name: 大肥鱼 Roblox 更新监控
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-watch
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 恢复上次监控记录
+        uses: actions/cache/restore@v4
+        with:
+          path: roblox-state.json
+          key: roblox-state-${{ github.run_id }}
+          restore-keys: |
+            roblox-state-
+
+      - name: 检测 Roblox 游戏更新
+        id: check
+        env:
+          UNIVERSE_IDS: ${{ vars.ROBLOX_UNIVERSE_IDS }}
+        shell: bash
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          ids = [
+              x.strip()
+              for x in os.environ["UNIVERSE_IDS"].split(",")
+              if x.strip()
+          ]
+
+          if not ids:
+              raise ValueError("请先配置 Roblox 游戏 Universe ID")
+
+          url = (
+              "https://games.roblox.com/v1/games"
+              "?universeIds=" + ",".join(ids)
+          )
+
+          request = urllib.request.Request(
+              url,
+              headers={"User-Agent": "Mozilla/5.0"}
+          )
+
+          with urllib.request.urlopen(request, timeout=20) as response:
+              games = json.load(response)["data"]
+
+          if not games:
+              raise RuntimeError("Roblox 未返回游戏数据")
+
+          path = Path("roblox-state.json")
+          old = json.loads(path.read_text()) if path.exists() else {}
+          new = dict(old)
+          messages = []
+
+          for game in games:
+              uid = str(game["id"])
+              updated = game["updated"]
+
+              if uid in old and old[uid] != updated:
+                  messages.append(
+                      "## 🐟 大肥鱼 · Roblox 更新通知\n"
+                      f"**{game['name']}**\n\n"
+                      "检测到游戏更新时间发生变化！\n\n"
+                      f"更新时间：{updated}\n\n"
+                      "具体更新内容暂未公开。\n\n"
+                      f"[前往游戏](https://www.roblox.com/games/{game['rootPlaceId']})"
+                  )
+
+              new[uid] = updated
+
+          changed = new != old
+
+          path.write_text(
+              json.dumps(new, ensure_ascii=False)
+          )
+
+          output = os.environ["GITHUB_OUTPUT"]
+
+          with open(output, "a") as f:
+              f.write(f"changed={'true' if changed else 'false'}\n")
+
+              if messages:
+                  f.write("notify=true\n")
+                  f.write("message<<EOF\n")
+                  f.write("\n\n---\n\n".join(messages))
+                  f.write("\nEOF\n")
+              else:
+                  f.write("notify=false\n")
+
+          print(f"成功检查 {len(games)} 个游戏")
+          PY
+
+      - name: 发送 QQ 群更新通知
+        if: steps.check.outputs.notify == 'true'
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: ${{ steps.check.outputs.message }}
+
+      - name: 保存最新监控记录
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: roblox-state.json
+          key: roblox-state-${{ github.run_id }}
