@@ -1,0 +1,65 @@
+
+name: QQ Group OpenID Lookup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lookup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install SDK
+        run: npm install @tencent-connect/qqbot-nodejs
+
+      - name: Connect QQ Bot
+        env:
+          QQ_APP_ID: ${{ secrets.QQ_GROUP_LOOKUP_APP_ID }}
+          QQ_APP_SECRET: ${{ secrets.QQ_GROUP_LOOKUP_APP_SECRET }}
+        run: |
+          cat > lookup.mjs <<'EOF'
+          import { QQBot } from "@tencent-connect/qqbot-nodejs";
+
+          const bot = new QQBot({
+            appId: process.env.QQ_APP_ID,
+            appSecret: process.env.QQ_APP_SECRET,
+            transport: "websocket",
+            logger: console
+          });
+
+          bot.on("ready", () => {
+            console.log("QQ机器人连接成功！");
+            console.log("现在请在目标群 @机器人。");
+          });
+
+          bot.on("message", (ctx, msg) => {
+            if (msg.kind !== "group") return;
+
+            console.log("找到群标识：");
+            console.log("group_openid =", msg.groupOpenid || "未提供");
+
+            if (msg.groupOpenid) {
+              process.exit(0);
+            }
+          });
+
+          bot.on("error", (err) => {
+            console.error("机器人错误：", err);
+          });
+
+          await bot.start();
+          EOF
+
+          node lookup.mjs
