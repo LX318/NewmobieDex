@@ -1,0 +1,80 @@
+
+name: 获取 QQ 群 OpenID
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  get-openid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 设置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 安装 QQ Bot SDK
+        run: npm install @tencent-connect/qqbot-nodejs
+
+      - name: 创建 OpenID 获取器
+        run: |
+          cat > lookup.mjs <<'EOF'
+          import { QQBot } from "@tencent-connect/qqbot-nodejs";
+
+          const appId = process.env.QQ_APP_ID;
+          const appSecret = process.env.QQ_SECRET;
+
+          if (!appId || !appSecret) {
+            throw new Error("缺少 QQ_APPID 或 QQ_SECRET");
+          }
+
+          const bot = new QQBot({
+            appId,
+            appSecret,
+            transport: "websocket",
+            logger: console
+          });
+
+          let found = false;
+
+          bot.on("ready", () => {
+            console.log("机器人已连接，等待群消息...");
+            console.log("现在请在目标 QQ 群里 @机器人 发一条消息。");
+          });
+
+          bot.on("message", async (ctx, msg) => {
+            if (found || msg.kind !== "group") return;
+
+            const id = msg.groupOpenid;
+
+            if (!id) {
+              console.log("收到群消息，但没有 groupOpenid 字段。");
+              return;
+            }
+
+            found = true;
+            console.log("================================");
+            console.log("获取成功！QQ_GROUP_OPENID：");
+            console.log(id);
+            console.log("================================");
+
+            await bot.stop();
+          });
+
+          bot.on("error", (err) => {
+            console.error("机器人连接错误：", err.message);
+          });
+
+          await bot.start();
+          EOF
+
+      - name: 连接机器人并获取 OpenID
+        env:
+          QQ_APP_ID: ${{ secrets.QQ_APPID }}
+          QQ_SECRET: ${{ secrets.QQ_SECRET }}
+        run: node lookup.mjs
