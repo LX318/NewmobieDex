@@ -4,7 +4,7 @@ name: mspaint 翻译提交监测
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/5 * * * *"
 
 permissions:
   contents: read
