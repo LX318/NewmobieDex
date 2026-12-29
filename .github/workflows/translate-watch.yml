@@ -1,9 +1,9 @@
 name: mspaint 翻译提交监测
 
-on:
+'on':
 workflow_dispatch:
 schedule:
-- cron: "*/5 * * * *"
+- cron: '*/5 * * * *'
 
 permissions:
 contents: write
@@ -90,8 +90,6 @@ steps:
               allow_status
           )
 
-      # ---------- 独立分支持久化 ----------
-
       def ensure_state_branch():
           ref = github_api(
               f"/repos/{REPO}/git/ref/heads/{STATE_BRANCH}",
@@ -122,7 +120,6 @@ steps:
               )
               print("监测记录分支创建成功。")
           except urllib.error.HTTPError:
-              # 可能是另一轮运行刚好创建了分支
               check = github_api(
                   f"/repos/{REPO}/git/ref/heads/{STATE_BRANCH}",
                   allow_status=(404,)
@@ -186,8 +183,6 @@ steps:
 
           print("监测记录已持久化。")
 
-      # ---------- 官方提交查询 ----------
-
       def github_commits(path, page=1):
           params = urllib.parse.urlencode({
               "path": path,
@@ -198,8 +193,6 @@ steps:
           return github_api(
               f"/repos/{REPO}/commits?{params}"
           )
-
-      # ---------- 翻译提交说明 ----------
 
       def translate(text):
           try:
@@ -225,8 +218,6 @@ steps:
           except Exception as error:
               print("自动翻译失败：", error)
               return None
-
-      # ---------- QQ 消息发送 ----------
 
       def get_token():
           result = request(
@@ -260,8 +251,6 @@ steps:
           )
 
           print("QQ 消息发送成功：", result.get("id"))
-
-      # ---------- 消息格式 ----------
 
       def format_message(language, commit, initial=False):
           message = commit["commit"]["message"]
@@ -303,8 +292,6 @@ steps:
 
           return "\n".join(lines)
 
-      # ---------- 主监测逻辑 ----------
-
       def main():
           ensure_state_branch()
           state = load_state()
@@ -324,7 +311,6 @@ steps:
               latest = commits[0]["sha"]
               print("官方最新 SHA：", latest[:7])
 
-              # 首次运行：只汇报当前最新状态
               if language not in state:
                   print("首次状态汇报：", language)
 
@@ -388,7 +374,6 @@ steps:
 
               print("待发送新提交数量：", len(new_commits))
 
-              # 从旧到新发送
               for commit in reversed(new_commits):
                   content = format_message(
                       language,
@@ -397,7 +382,6 @@ steps:
 
                   send(token, content)
 
-                  # 发送成功后立即更新记录
                   state[language] = commit["sha"]
                   save_state(state)
 
