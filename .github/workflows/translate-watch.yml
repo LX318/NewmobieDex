@@ -1,0 +1,317 @@
+
+name: mspaint 翻译提交监测
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mspaint-commit-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 恢复监测记录
+        uses: actions/cache/restore@v4
+        with:
+          path: monitor-state
+          key: mspaint-commit-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mspaint-commit-v2-
+
+      - name: 检查官方翻译提交
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          QQ_APPID: ${{ secrets.TRANSLATE_QQ_APPID }}
+          QQ_SECRET: ${{ secrets.TRANSLATE_QQ_SECRET }}
+          QQ_GROUP_OPENID: ${{ secrets.TRANSLATE_QQ_GROUP_OPENID }}
+        run: |
+          mkdir -p monitor-state
+
+          cat > watch.py <<'PY'
+          import os
+          import json
+          import time
+          import urllib.request
+          import urllib.parse
+          from pathlib import Path
+
+          REPO = "mspaint-cc/translations"
+          STATE = Path("monitor-state/commits.json")
+
+          TARGETS = {
+              "aft": "translations/zh/aft.json",
+              "apf": "translations/zh/apf.json",
+              "classical": "translations/zh/classical.json",
+              "cn": "translations/zh/cn.json",
+              "hant": "translations/zh/hant.json",
+              "cat": "translations/en/cat.json",
+          }
+
+          def request(url, payload=None, headers=None):
+              headers = dict(headers or {})
+              data = None
+
+              if payload is not None:
+                  data = json.dumps(
+                      payload, ensure_ascii=False
+                  ).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  headers=headers
+              )
+
+              try:
+                  with urllib.request.urlopen(
+                      req, timeout=30
+                  ) as response:
+                      return json.loads(response.read())
+              except urllib.error.HTTPError as e:
+                  print(e.read().decode("utf-8"))
+                  raise
+
+          def github_commits(path, page=1):
+              params = urllib.parse.urlencode({
+                  "path": path,
+                  "per_page": 50,
+                  "page": page
+              })
+
+              return request(
+                  f"https://api.github.com/repos/{REPO}/commits?{params}",
+                  headers={
+                      "Authorization":
+                          "Bearer " + os.environ["GITHUB_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "mspaint-translation-watch"
+                  }
+              )
+
+          def translate(text):
+              try:
+                  params = urllib.parse.urlencode({
+                      "client": "gtx",
+                      "sl": "auto",
+                      "tl": "zh-CN",
+                      "dt": "t",
+                      "q": text
+                  })
+
+                  result = request(
+                      "https://translate.googleapis.com/"
+                      "translate_a/single?" + params
+                  )
+
+                  return "".join(
+                      item[0]
+                      for item in result[0]
+                      if item[0]
+                  )
+              except Exception as error:
+                  print("翻译失败：", error)
+                  return None
+
+          def get_token():
+              result = request(
+                  "https://bots.qq.com/app/getAppAccessToken",
+                  {
+                      "appId": os.environ["QQ_APPID"],
+                      "clientSecret": os.environ["QQ_SECRET"]
+                  }
+              )
+
+              return result["access_token"]
+
+          def send(token, content):
+              group = urllib.parse.quote(
+                  os.environ["QQ_GROUP_OPENID"],
+                  safe=""
+              )
+
+              result = request(
+                  "https://api.sgroup.qq.com/v2/groups/"
+                  + group + "/messages",
+                  {
+                      "msg_type": 2,
+                      "markdown": {
+                          "content": content
+                      }
+                  },
+                  headers={
+                      "Authorization": "QQBot " + token
+                  }
+              )
+
+              print("QQ 消息发送成功：", result.get("id"))
+
+          def format_message(language, commit, initial=False):
+              message = commit["commit"]["message"]
+              url = commit["html_url"]
+              sha = commit["sha"]
+
+              original = message[:900]
+              translated = translate(original)
+
+              original = original.replace("```", "'''")
+
+              if initial:
+                  title = "## 📋 当前最新翻译状态"
+              else:
+                  title = "## 📢 mspaint 翻译更新"
+
+              lines = [
+                  title,
+                  "",
+                  f"**语言：{language}**",
+                  "",
+                  "```",
+                  original,
+                  "```",
+                  ""
+              ]
+
+              if translated:
+                  lines.extend([
+                      "**中文翻译：**",
+                      translated,
+                      ""
+                  ])
+
+              lines.extend([
+                  f"[查看官方提交]({url})",
+                  f"更新日志：**{language}**",
+                  f"提交：`{sha[:7]}`"
+              ])
+
+              return "\n".join(lines)
+
+          def save(state):
+              STATE.write_text(
+                  json.dumps(
+                      state,
+                      ensure_ascii=False,
+                      indent=2
+                  ),
+                  encoding="utf-8"
+              )
+
+          def main():
+              if STATE.exists():
+                  state = json.loads(
+                      STATE.read_text(encoding="utf-8")
+                  )
+              else:
+                  state = {}
+
+              token = None
+
+              for language, path in TARGETS.items():
+                  print("==============================")
+                  print("检查语言：" + language)
+
+                  commits = github_commits(path)
+
+                  if not commits:
+                      print("没有提交记录。")
+                      continue
+
+                  latest = commits[0]["sha"]
+
+                  # 首次运行：汇报当前最新状态
+                  if language not in state:
+                      print("首次汇报：" + language)
+
+                      if token is None:
+                          token = get_token()
+
+                      content = format_message(
+                          language,
+                          commits[0],
+                          initial=True
+                      )
+
+                      send(token, content)
+
+                      state[language] = latest
+                      save(state)
+
+                      time.sleep(2)
+                      continue
+
+                  previous = state[language]
+
+                  # 没有更新
+                  if latest == previous:
+                      print("没有更新：" + language)
+                      continue
+
+                  print("发现新提交：" + language)
+
+                  new_commits = []
+                  page = 1
+
+                  # 收集自上次检查以来的全部新提交
+                  while True:
+                      if not commits:
+                          raise RuntimeError(
+                              "找不到上次记录的提交，"
+                              "停止运行以避免漏报"
+                          )
+
+                      found = False
+
+                      for commit in commits:
+                          if commit["sha"] == previous:
+                              found = True
+                              break
+
+                          new_commits.append(commit)
+
+                      if found:
+                          break
+
+                      page += 1
+                      commits = github_commits(path, page)
+
+                  if token is None:
+                      token = get_token()
+
+                  # 按提交时间从旧到新发送
+                  for commit in reversed(new_commits):
+                      content = format_message(
+                          language,
+                          commit
+                      )
+
+                      send(token, content)
+
+                      state[language] = commit["sha"]
+                      save(state)
+
+                      time.sleep(2)
+
+              print("==============================")
+              print("六种语言检查完成。")
+
+          main()
+          PY
+
+          python watch.py
+
+      - name: 保存最新监测记录
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: monitor-state
+          key: mspaint-commit-v2-${{ github.run_id }}-${{ github.run_attempt }}
