@@ -1,9 +1,9 @@
 name: mspaint 翻译提交监测
 
-'on':
+on:
 workflow_dispatch:
 schedule:
-- cron: '*/5 * * * *'
+- cron: "*/5 * * * *"
 
 permissions:
 contents: write
@@ -71,10 +71,7 @@ steps:
           try:
               with urllib.request.urlopen(req, timeout=30) as response:
                   raw = response.read()
-                  if not raw:
-                      return {}
-                  return json.loads(raw)
-
+                  return json.loads(raw) if raw else {}
           except urllib.error.HTTPError as e:
               body = e.read().decode("utf-8", errors="replace")
               if e.code in allow_status:
@@ -100,7 +97,7 @@ steps:
               print("监测记录分支已存在。")
               return
 
-          print("首次创建监测记录分支……")
+          print("创建监测记录分支……")
 
           repo_info = github_api(f"/repos/{REPO}")
           default_branch = repo_info["default_branch"]
@@ -128,18 +125,14 @@ steps:
                   raise
 
       def load_state():
-          encoded_path = urllib.parse.quote(
-              STATE_PATH, safe="/"
-          )
-
+          path = urllib.parse.quote(STATE_PATH, safe="/")
           result = github_api(
-              f"/repos/{REPO}/contents/{encoded_path}"
-              f"?ref={STATE_BRANCH}",
+              f"/repos/{REPO}/contents/{path}?ref={STATE_BRANCH}",
               allow_status=(404,)
           )
 
           if not result:
-              print("没有历史记录，准备首次汇报。")
+              print("没有历史记录，执行首次状态汇报。")
               return {}
 
           content = base64.b64decode(
@@ -147,17 +140,14 @@ steps:
           ).decode("utf-8")
 
           state = json.loads(content)
-          print("已恢复历史监测记录：", state)
+          print("已恢复监测记录：", state)
           return state
 
       def save_state(state):
-          encoded_path = urllib.parse.quote(
-              STATE_PATH, safe="/"
-          )
+          path = urllib.parse.quote(STATE_PATH, safe="/")
 
           old = github_api(
-              f"/repos/{REPO}/contents/{encoded_path}"
-              f"?ref={STATE_BRANCH}",
+              f"/repos/{REPO}/contents/{path}?ref={STATE_BRANCH}",
               allow_status=(404,)
           )
 
@@ -177,11 +167,11 @@ steps:
               payload["sha"] = old["sha"]
 
           github_api(
-              f"/repos/{REPO}/contents/{encoded_path}",
+              f"/repos/{REPO}/contents/{path}",
               payload
           )
 
-          print("监测记录已持久化。")
+          print("监测记录保存成功。")
 
       def github_commits(path, page=1):
           params = urllib.parse.urlencode({
@@ -214,9 +204,8 @@ steps:
                   for item in result[0]
                   if item[0]
               )
-
           except Exception as error:
-              print("自动翻译失败：", error)
+              print("翻译失败：", error)
               return None
 
       def get_token():
@@ -227,7 +216,6 @@ steps:
                   "clientSecret": os.environ["QQ_SECRET"]
               }
           )
-
           return result["access_token"]
 
       def send(token, content):
@@ -241,22 +229,15 @@ steps:
               + group + "/messages",
               {
                   "msg_type": 2,
-                  "markdown": {
-                      "content": content
-                  }
+                  "markdown": {"content": content}
               },
-              {
-                  "Authorization": "QQBot " + token
-              }
+              {"Authorization": "QQBot " + token}
           )
 
           print("QQ 消息发送成功：", result.get("id"))
 
       def format_message(language, commit, initial=False):
           message = commit["commit"]["message"]
-          url = commit["html_url"]
-          sha = commit["sha"]
-
           original = message[:900].replace("```", "'''")
           translated = translate(original)
 
@@ -285,9 +266,9 @@ steps:
               ])
 
           lines.extend([
-              f"[查看官方提交]({url})",
+              f"[查看官方提交]({commit['html_url']})",
               f"更新日志：**{language}**",
-              f"提交：`{sha[:7]}`"
+              f"提交：`{commit['sha'][:7]}`"
           ])
 
           return "\n".join(lines)
@@ -309,36 +290,35 @@ steps:
                   continue
 
               latest = commits[0]["sha"]
-              print("官方最新 SHA：", latest[:7])
+              print("最新提交：", latest[:7])
 
               if language not in state:
-                  print("首次状态汇报：", language)
+                  print("首次汇报：", language)
 
                   if token is None:
                       token = get_token()
 
-                  content = format_message(
-                      language,
-                      commits[0],
-                      initial=True
+                  send(
+                      token,
+                      format_message(
+                          language,
+                          commits[0],
+                          initial=True
+                      )
                   )
-
-                  send(token, content)
 
                   state[language] = latest
                   save_state(state)
-
                   time.sleep(2)
                   continue
 
               previous = state[language]
-              print("上次记录 SHA：", previous[:7])
 
               if latest == previous:
-                  print("没有新提交。")
+                  print("没有更新：", language)
                   continue
 
-              print("发现新提交，开始查找完整提交记录。")
+              print("发现新提交：", language)
 
               new_commits = []
               page = 1
@@ -355,7 +335,6 @@ steps:
                       if commit["sha"] == previous:
                           found = True
                           break
-
                       new_commits.append(commit)
 
                   if found:
@@ -365,30 +344,22 @@ steps:
 
               if not found:
                   raise RuntimeError(
-                      f"{language} 找不到上次记录的提交。"
-                      "为避免漏报或重复汇报，已停止本轮。"
+                      language + " 找不到上次记录的提交，停止本轮。"
                   )
 
               if token is None:
                   token = get_token()
 
-              print("待发送新提交数量：", len(new_commits))
+              print("待发送数量：", len(new_commits))
 
               for commit in reversed(new_commits):
-                  content = format_message(
-                      language,
-                      commit
-                  )
-
-                  send(token, content)
+                  send(token, format_message(language, commit))
 
                   state[language] = commit["sha"]
                   save_state(state)
-
                   time.sleep(2)
 
-          print("\n==============================")
-          print("六种指定翻译检查完成。")
+          print("\n六种指定翻译检查完成。")
 
       main()
       PY
