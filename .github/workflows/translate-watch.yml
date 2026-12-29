@@ -1,11 +1,11 @@
 name: YAML 格式测试
 
-on:
-workflow_dispatch:
+'on':
+  workflow_dispatch: {}
 
 jobs:
-test:
-runs-on: ubuntu-latest
-steps:
-- name: 测试成功
-run: echo "YAML 正常运行"
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 测试成功
+        run: echo "YAML 正常运行"
