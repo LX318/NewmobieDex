@@ -10,7 +10,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 BASE_URL = "https://v3rmillion.net"
-FEED_URL = BASE_URL + "/forums/roblox.19/index.rss"
+FEED_URL = BASE_URL + "/forums/roblox.19/"
 STATE_FILE = Path("v3rmillion-state.json")
 
 HEADERS = {
