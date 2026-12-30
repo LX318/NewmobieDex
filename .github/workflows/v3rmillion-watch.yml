@@ -1,0 +1,96 @@
+name: V3rmillion Roblox 监控
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+
+  workflow_dispatch:
+    inputs:
+      test_notify:
+        description: '发送 QQ 测试消息'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v3rmillion-watch
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: inputs.test_notify != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    outputs:
+      matrix: ${{ steps.check.outputs.matrix }}
+      has_notifications: ${{ steps.check.outputs.has_notifications }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore monitor state
+        uses: actions/cache/restore@v4
+        with:
+          path: v3rmillion-state.json
+          key: v3rmillion-state-${{ github.run_id }}
+          restore-keys: |
+            v3rmillion-state-
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade beautifulsoup4
+
+      - name: Check V3rmillion
+        id: check
+        run: |
+          python3 .github/workflows/scripts/v3rmillion_watch.py
+
+      - name: Save monitor state
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: v3rmillion-state.json
+          key: v3rmillion-state-${{ github.run_id }}
+
+  notify:
+    needs: prepare
+
+    if: needs.prepare.outputs.has_notifications == 'true'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Send QQ notification
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: ${{ matrix.message }}
+
+  test:
+    if: inputs.test_notify == true
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Send QQ test
+        uses: H3CoF6/qq-notify-action@b9b5bfc84ebd4323a5d844af07f1d20fb33aebe0
+        with:
+          appid: ${{ secrets.QQ_APPID }}
+          secret: ${{ secrets.QQ_SECRET }}
+          group_openid: ${{ secrets.QQ_GROUP_OPENID }}
+          message: 'V3rmillion Roblox 监控测试成功！'
